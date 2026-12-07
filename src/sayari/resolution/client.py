@@ -56,7 +56,7 @@ class ResolutionClient:
         profile: typing.Optional[ProfileEnum] = None,
         name_min_percentage: typing.Optional[int] = None,
         name_min_tokens: typing.Optional[int] = None,
-        minimum_score_threshold: typing.Optional[int] = None,
+        min_score_threshold: typing.Optional[int] = None,
         search_fallback: typing.Optional[bool] = None,
         cutoff_threshold: typing.Optional[int] = None,
         candidate_pool_size: typing.Optional[int] = None,
@@ -111,8 +111,8 @@ class ResolutionClient:
         name_min_tokens : typing.Optional[int]
             Adding this param enables an alternative matching logic. It sets the minimum number of matching tokens the resolved hits need to have in common with the user input to be considered a "hit". Accepts non-negative integers.
 
-        minimum_score_threshold : typing.Optional[int]
-            Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 77, and tuned for general use-case accuracy. Increase the value for stricter matching, reduce to loosen.
+        min_score_threshold : typing.Optional[int]
+            Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 0, meaning no minimum score filtering is applied. Increase the value for stricter matching.
 
         search_fallback : typing.Optional[bool]
             Enables a name search fallback when either the corporate or supplier profiles fails to find a match. When invoked, the fallback will make a call similar to /search/entity on name only. By default set to false.
@@ -127,7 +127,7 @@ class ResolutionClient:
             Bypasses the post-processing setps and re-ranking. Useful for debugging. By default set to false, set to true to enable.
 
         enable_llm_clean : typing.Optional[bool]
-            Whether to enable LLM-based data cleaning to remove noise and standardize entity attributes. Defaults to true if not supplied. Set to false to disable LLM cleaning.
+            Whether to enable LLM-based data cleaning to remove noise and standardize entity attributes. Defaults to false if not supplied. Set to true to enable LLM cleaning.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -168,7 +168,7 @@ class ResolutionClient:
                 "profile": profile,
                 "name_min_percentage": name_min_percentage,
                 "name_min_tokens": name_min_tokens,
-                "minimum_score_threshold": minimum_score_threshold,
+                "min_score_threshold": min_score_threshold,
                 "search_fallback": search_fallback,
                 "cutoff_threshold": cutoff_threshold,
                 "candidate_pool_size": candidate_pool_size,
@@ -668,7 +668,7 @@ class AsyncResolutionClient:
         profile: typing.Optional[ProfileEnum] = None,
         name_min_percentage: typing.Optional[int] = None,
         name_min_tokens: typing.Optional[int] = None,
-        minimum_score_threshold: typing.Optional[int] = None,
+        min_score_threshold: typing.Optional[int] = None,
         search_fallback: typing.Optional[bool] = None,
         cutoff_threshold: typing.Optional[int] = None,
         candidate_pool_size: typing.Optional[int] = None,
@@ -723,8 +723,8 @@ class AsyncResolutionClient:
         name_min_tokens : typing.Optional[int]
             Adding this param enables an alternative matching logic. It sets the minimum number of matching tokens the resolved hits need to have in common with the user input to be considered a "hit". Accepts non-negative integers.
 
-        minimum_score_threshold : typing.Optional[int]
-            Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 77, and tuned for general use-case accuracy. Increase the value for stricter matching, reduce to loosen.
+        min_score_threshold : typing.Optional[int]
+            Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 0, meaning no minimum score filtering is applied. Increase the value for stricter matching.
 
         search_fallback : typing.Optional[bool]
             Enables a name search fallback when either the corporate or supplier profiles fails to find a match. When invoked, the fallback will make a call similar to /search/entity on name only. By default set to false.
@@ -739,7 +739,7 @@ class AsyncResolutionClient:
             Bypasses the post-processing setps and re-ranking. Useful for debugging. By default set to false, set to true to enable.
 
         enable_llm_clean : typing.Optional[bool]
-            Whether to enable LLM-based data cleaning to remove noise and standardize entity attributes. Defaults to true if not supplied. Set to false to disable LLM cleaning.
+            Whether to enable LLM-based data cleaning to remove noise and standardize entity attributes. Defaults to false if not supplied. Set to true to enable LLM cleaning.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -788,7 +788,7 @@ class AsyncResolutionClient:
                 "profile": profile,
                 "name_min_percentage": name_min_percentage,
                 "name_min_tokens": name_min_tokens,
-                "minimum_score_threshold": minimum_score_threshold,
+                "min_score_threshold": min_score_threshold,
                 "search_fallback": search_fallback,
                 "cutoff_threshold": cutoff_threshold,
                 "candidate_pool_size": candidate_pool_size,
