@@ -10,7 +10,7 @@ def load_env_vars_and_authenticate(environment=None):
     Loads environment variables, checks if CLIENT_ID and CLIENT_SECRET are set,
     and authenticates the Sayari client. If an environment is provided, it is
     used; otherwise, the default environment is used. Additionally, ensures that
-    Python version 3.9 or higher is used.
+    Python version 3.10 or higher is used.
 
     Parameters:
     - environment (optional): A `SayariEnvironment` object to set the desired
@@ -19,10 +19,10 @@ def load_env_vars_and_authenticate(environment=None):
     Returns:
     - client: An authenticated `Sayari` client.
     """
-    # Check Python version (must be 3.9 or higher)
-    if version_info < (3, 9):
+    # Check Python version (must be 3.10 or higher)
+    if version_info < (3, 10):
         exit(
-            "Python 3.9.x or higher is required to run this script. Please upgrade your Python version."
+            "Python 3.10.x or higher is required to run this script. Please upgrade your Python version."
         )
 
     # Load environment variables from .env file
