@@ -76,9 +76,9 @@ class ResolutionBody(UniversalBaseModel):
     An array of tag labels to associate with each resolved entity
     """
 
-    minimum_score_threshold: typing.Optional[int] = pydantic.Field(default=None)
+    min_score_threshold: typing.Optional[int] = pydantic.Field(default=None)
     """
-    Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 77, and tuned for general use-case accuracy. Increase the value for stricter matching, reduce to loosen.
+    Specifies the minimum score required to pass, which controls the strictness of the matching threshold. The default value is 0, meaning no minimum score filtering is applied. Increase the value for stricter matching.
     """
 
     search_fallback: typing.Optional[bool] = pydantic.Field(default=None)

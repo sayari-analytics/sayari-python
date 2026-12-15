@@ -8,7 +8,7 @@ import pydantic
 
 class NotFoundResponse(UniversalBaseModel):
     """
-    Request made with an unsupported HTTP method.
+    Resource not found or does not exist.
     """
 
     status: int
