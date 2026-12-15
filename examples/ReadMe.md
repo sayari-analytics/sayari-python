@@ -14,7 +14,7 @@ This script reads a CSV file (`entities_to_screen.csv`) and resolves the entitie
 
 ### 2. `env_loader.py`
 This script is used to load environment variables from a `.env` file and authenticate the Sayari client. Key operations include:
-- Verifying the Python version (requires Python 3.9 or higher).
+- Verifying the Python version (requires Python 3.10 or higher).
 - Loading `CLIENT_ID` and `CLIENT_SECRET` from environment variables.
 - Authenticating with the Sayari API using these credentials.
 
@@ -48,7 +48,7 @@ This script interacts with the Sayari API to search for trade data related to a 
 ## Setup
 
 ### Prerequisites
-- Python 3.9 or higher
+- Python 3.10 or higher
 - `pip` installed for package management
 - A `.env` file with the following variables:
   - `CLIENT_ID`
