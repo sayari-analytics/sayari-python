@@ -147,7 +147,7 @@ client = load_env_vars_and_authenticate()
 
 - **Missing CLIENT_ID or CLIENT_SECRET**: Ensure that your `.env` file contains both `CLIENT_ID` and `CLIENT_SECRET`. If not present, the script will exit with an error message.
 
-- **Python Version Error**: If the script exits with the message `"Python 3.9.x or higher is required"`, make sure you are running the correct version of Python.
+- **Python Version Error**: If the script exits with the message `"Python 3.10.x or higher is required"`, make sure you are running the correct version of Python.
 <!-- End Troubleshooting -->
 
 # OAuth
