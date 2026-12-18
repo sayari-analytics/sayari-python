@@ -160,9 +160,9 @@ jobs:
               if " with " in low:
                   base, exc = low.split(" with ", 1)
                   base = base.strip()
-                  exc = exc.strip()
+                  exc_norm = re.sub(r"[\s_]+", "-", exc.strip())
                   base_tier = classify_single_license(base)
-                  if base_tier == BLOCK and any(k in exc for k in LINKING_EXCEPTIONS):
+                  if base_tier == BLOCK and any(k in exc_norm for k in LINKING_EXCEPTIONS):
                       return WARN
                   return base_tier
 
@@ -171,13 +171,14 @@ jobs:
               if low in STRONG_COPYLEFT_EXACT:
                   return BLOCK
 
-              # Free-text / Trove classifier normalization (check LGPL/lesser BEFORE GPL!)
+              # Free-text / Trove classifier normalization (check LGPL/lesser/CeCILL-C BEFORE GPL/CeCILL!)
               if any(k in low for k in (
                   "lesser general public", "library or lesser general public",
-                  "lgpl", "mozilla public license", "eclipse public license",
-                  "common development and distribution", "common public license",
+                  "lgpl", "mozilla public license", "netscape public license",
+                  "eclipse public license", "common development and distribution",
+                  "common development-and-distribution", "common public license",
                   "ibm public license", "apple public source license",
-                  "sun public license", "classpath exception",
+                  "sun public license", "cecill-c", "classpath exception",
               )):
                   return WARN
 
@@ -185,7 +186,8 @@ jobs:
                   "affero", "agpl", "server side public", "sspl",
                   "european union public", "eupl", "open software license",
                   "common public attribution", "reciprocal public license",
-                  "q public license", "sleepycat", "creative commons attribution share alike",
+                  "q public license", "qt public license", "sleepycat",
+                  "cecill-1", "cecill-2", "creative commons attribution share alike",
                   "cc-by-sa", "cc by-sa",
               )):
                   return BLOCK
@@ -203,9 +205,29 @@ jobs:
               return ALLOW
 
 
+          def _normalize_prose_license_phrases(expr: str) -> str:
+              s = expr.strip()
+              s = re.sub(r"\blibrary\s+or\s+lesser\b", "lesser", s, flags=re.IGNORECASE)
+              s = re.sub(r"\bor\s+later\b", "or-later", s, flags=re.IGNORECASE)
+              s = re.sub(r"\bdevelopment\s+and\s+distribution\b", "development-and-distribution", s, flags=re.IGNORECASE)
+              s = re.sub(r"\bnotice\s+and\s+disclaimer\b", "notice-and-disclaimer", s, flags=re.IGNORECASE)
+              s = re.sub(r"\battribution\s+and\s+share\b", "attribution-share", s, flags=re.IGNORECASE)
+              # Unwrap parenthesized abbreviations/single-atoms that contain no boolean OR/AND (e.g. "(GPLv2)", "(LGPL)")
+              while True:
+                  nxt = re.sub(
+                      r"\(([^()]*)\)",
+                      lambda m: m.group(0) if re.search(r"\b(?:OR|AND)\b", m.group(1), re.IGNORECASE) else f" {m.group(1)} ",
+                      s,
+                  )
+                  if nxt == s:
+                      break
+                  s = nxt
+              return s
+
+
           def _tokenize_spdx(expr: str) -> list[str]:
-              # Normalize common prose dual-license connectors before tokenizing
-              cleaned = expr.strip()
+              # Normalize common prose dual-license connectors & Trove phrases before tokenizing
+              cleaned = _normalize_prose_license_phrases(expr)
               if "/" in cleaned and "http" not in cleaned.lower() and " " not in cleaned:
                   cleaned = " OR ".join(p for p in cleaned.split("/") if p)
               tokens: list[str] = []
@@ -1179,7 +1201,7 @@ jobs:
                           continue
                       if f"{hd.system.lower()}:{hd.name.lower()}" in allowlist or hd.name.lower() in allowlist:
                           continue
-                      if is_loose_manifest and not hd.version and hd.name.lower() in lockfile_resolved_dirs.get((parent_key, hd.system), set()):
+                      if is_loose_manifest and hd.name.lower() in lockfile_resolved_dirs.get((parent_key, hd.system), set()):
                           continue
                       seen_in_manifest.add(key3)
                       prev_versions = base_by_name.get((hd.system, hd.name.lower()), [])
@@ -1199,7 +1221,10 @@ jobs:
                   fut_map = {pool.submit(resolve_license, dep): dep for dep in to_resolve}
                   for fut in concurrent.futures.as_completed(fut_map):
                       dep = fut_map[fut]
-                      license_cache[(dep.system, dep.name.lower(), dep.version)] = fut.result() or "UNKNOWN"
+                      ckey = (dep.system, dep.name.lower(), dep.version)
+                      res = fut.result() or "UNKNOWN"
+                      if res != "UNKNOWN" or ckey not in license_cache:
+                          license_cache[ckey] = res
 
               findings: list[Finding] = []
               unknown_deps: list[tuple[str, DepKey]] = []
