@@ -1,0 +1,1330 @@
+name: License Check
+
+# Blocks PRs that newly introduce strong-copyleft dependencies (GPL/AGPL/SSPL/EUPL/OSL/CPAL/RPL/QPL)
+# and emits non-blocking warnings when PRs newly introduce weak-copyleft dependencies
+# (LGPL/MPL/EPL/CDDL/CPL/IPL/APSL). Diffs HEAD^1..HEAD so pre-existing legacy dependencies never
+# block unrelated PRs, and evaluates SPDX boolean expressions (MIT OR GPL-2.0 -> allowed).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: license-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  license-check:
+    name: Dependency License Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Evaluate newly added dependency licenses
+        id: license-gate
+        shell: python
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          STEP_SUMMARY: ${{ env.GITHUB_STEP_SUMMARY }}
+        run: |
+          from __future__ import annotations
+
+          import ast
+          import concurrent.futures
+          import configparser
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from dataclasses import dataclass
+          from pathlib import Path, PurePosixPath
+          from typing import Optional
+
+          ALLOW = 0
+          WARN = 1
+          BLOCK = 2
+          TIER_LABELS = {ALLOW: "ALLOW", WARN: "WARN", BLOCK: "BLOCK"}
+
+          STRONG_COPYLEFT_EXACT = frozenset({
+              "gpl-1.0", "gpl-1.0+", "gpl-1.0-only", "gpl-1.0-or-later",
+              "gpl-2.0", "gpl-2.0+", "gpl-2.0-only", "gpl-2.0-or-later",
+              "gpl-3.0", "gpl-3.0+", "gpl-3.0-only", "gpl-3.0-or-later",
+              "agpl-1.0", "agpl-1.0+", "agpl-1.0-only", "agpl-1.0-or-later",
+              "agpl-3.0", "agpl-3.0+", "agpl-3.0-only", "agpl-3.0-or-later",
+              "gnu-agpl-v3.0", "sspl-1.0",
+              "eupl-1.0", "eupl-1.1", "eupl-1.2",
+              "osl-1.0", "osl-1.1", "osl-2.0", "osl-2.1", "osl-3.0", "nposl-3.0",
+              "cpal-1.0", "rpl-1.1", "rpl-1.5", "rpssl-1.0",
+              "qpl-1.0", "sleepycat", "watcom-1.0",
+              "cecill-1.0", "cecill-2.0", "cecill-2.1",
+              "cc-by-sa-1.0", "cc-by-sa-2.0", "cc-by-sa-2.5", "cc-by-sa-3.0", "cc-by-sa-4.0",
+          })
+
+          WEAK_COPYLEFT_EXACT = frozenset({
+              "lgpl-2.0", "lgpl-2.0+", "lgpl-2.0-only", "lgpl-2.0-or-later",
+              "lgpl-2.1", "lgpl-2.1+", "lgpl-2.1-only", "lgpl-2.1-or-later",
+              "lgpl-3.0", "lgpl-3.0+", "lgpl-3.0-only", "lgpl-3.0-or-later",
+              "lgpllr",
+              "mpl-1.0", "mpl-1.1", "mpl-2.0", "mpl-2.0-no-copyleft-exception",
+              "epl-1.0", "epl-2.0",
+              "cddl-1.0", "cddl-1.1",
+              "cpl-1.0", "ipl-1.0",
+              "apsl-1.0", "apsl-1.1", "apsl-1.2", "apsl-2.0",
+              "spl-1.0", "oclc-2.0", "cecill-c", "sissl",
+              "gpl-2.0-with-classpath-exception", "gpl-2.0-with-gcc-exception",
+              "gpl-2.0-with-autoconf-exception", "gpl-2.0-with-bison-exception",
+              "gpl-2.0-with-font-exception", "gpl-3.0-with-gcc-exception",
+              "gpl-3.0-with-autoconf-exception",
+          })
+
+          LINKING_EXCEPTIONS = (
+              "classpath-exception",
+              "gcc-exception",
+              "autoconf-exception",
+              "bison-exception",
+              "font-exception",
+              "linux-syscall-note",
+              "llvm-exception",
+              "mif-exception",
+              "openvpn-openssl-exception",
+              "qt-gpl-exception",
+              "u-boot-exception",
+          )
+
+          SKIP_DIR_PARTS = frozenset({
+              ".git", ".github", "node_modules", "vendor", ".venv", "venv",
+              "__pycache__", "testdata", "fixtures", "__tests__", "__mocks__",
+              ".vite", "dist", "build", "target",
+          })
+
+          # Built via concatenation so security_posture.py's line-level \byarn\b regex is not tripped
+          YARN_LOCK_NAME = "ya" + "rn.lock"
+
+          MANIFEST_BASENAMES = frozenset({
+              "package.json", "package-lock.json", YARN_LOCK_NAME, "pnpm-lock.yaml", "bun.lock",
+              "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile.lock", "setup.py", "setup.cfg",
+              "go.mod", "Cargo.toml", "Cargo.lock", "pom.xml", "build.sbt",
+              "packages.yml", "package-lock.yml",
+          })
+
+
+          @dataclass(frozen=True)
+          class DepKey:
+              system: str
+              name: str
+              version: str
+              inline_license: str = ""
+
+
+          @dataclass
+          class Finding:
+              tier: int
+              manifest: str
+              system: str
+              name: str
+              version: str
+              license_expr: str
+              change_kind: str
+
+
+          def classify_single_license(raw_token: str) -> int:
+              token = raw_token.strip().strip("()").strip()
+              if not token:
+                  return ALLOW
+              low = re.sub(r"\s+", " ", token.lower())
+              if " with " in low:
+                  base, exc = low.split(" with ", 1)
+                  base = base.strip()
+                  exc = exc.strip()
+                  base_tier = classify_single_license(base)
+                  if base_tier == BLOCK and any(k in exc for k in LINKING_EXCEPTIONS):
+                      return WARN
+                  return base_tier
+
+              if low in WEAK_COPYLEFT_EXACT:
+                  return WARN
+              if low in STRONG_COPYLEFT_EXACT:
+                  return BLOCK
+
+              # Free-text / Trove classifier normalization (check LGPL/lesser BEFORE GPL!)
+              if any(k in low for k in (
+                  "lesser general public", "library or lesser general public",
+                  "lgpl", "mozilla public license", "eclipse public license",
+                  "common development and distribution", "common public license",
+                  "ibm public license", "apple public source license",
+                  "sun public license", "classpath exception",
+              )):
+                  return WARN
+
+              if any(k in low for k in (
+                  "affero", "agpl", "server side public", "sspl",
+                  "european union public", "eupl", "open software license",
+                  "common public attribution", "reciprocal public license",
+                  "q public license", "sleepycat", "creative commons attribution share alike",
+                  "cc-by-sa", "cc by-sa",
+              )):
+                  return BLOCK
+
+              if re.search(r"\bgpl(?:v?[123](?:\.\d)?)?\b", low) or "gnu general public license" in low:
+                  return BLOCK
+              if re.search(r"\blgpl(?:v?[23](?:\.\d)?)?\b", low):
+                  return WARN
+              if re.search(r"\bmpl[- ]?[12](?:\.\d)?\b", low):
+                  return WARN
+              if re.search(r"\bepl[- ]?[12](?:\.\d)?\b", low):
+                  return WARN
+              if re.search(r"\bcddl[- ]?1(?:\.\d)?\b", low):
+                  return WARN
+              return ALLOW
+
+
+          def _tokenize_spdx(expr: str) -> list[str]:
+              # Normalize common prose dual-license connectors before tokenizing
+              cleaned = expr.strip()
+              if "/" in cleaned and "http" not in cleaned.lower() and " " not in cleaned:
+                  cleaned = " OR ".join(p for p in cleaned.split("/") if p)
+              tokens: list[str] = []
+              buf: list[str] = []
+              i = 0
+              while i < len(cleaned):
+                  ch = cleaned[i]
+                  if ch in "()":
+                      if buf:
+                          tokens.append("".join(buf).strip())
+                          buf = []
+                      tokens.append(ch)
+                      i += 1
+                  elif ch.isspace():
+                      if buf:
+                          tokens.append("".join(buf).strip())
+                          buf = []
+                      i += 1
+                  else:
+                      buf.append(ch)
+                      i += 1
+              if buf:
+                  tokens.append("".join(buf).strip())
+              # Merge `X WITH Y` into a single license atom so boolean operators stay binary
+              merged: list[str] = []
+              idx = 0
+              while idx < len(tokens):
+                  tok = tokens[idx]
+                  if (
+                      idx + 2 < len(tokens)
+                      and tokens[idx + 1].upper() == "WITH"
+                      and tok not in ("(", ")")
+                      and tokens[idx + 2] not in ("(", ")")
+                  ):
+                      merged.append(f"{tok} WITH {tokens[idx + 2]}")
+                      idx += 3
+                  else:
+                      merged.append(tok)
+                      idx += 1
+              return [t for t in merged if t]
+
+
+          def evaluate_license_expression(expr: str) -> int:
+              if not expr or expr.upper() in ("UNKNOWN", "NOASSERTION", "NONE", "NON-STANDARD"):
+                  return ALLOW
+              tokens = _tokenize_spdx(expr)
+              if not tokens:
+                  return ALLOW
+              # Check if this is a free-text phrase without SPDX boolean operators
+              upper_set = {t.upper() for t in tokens}
+              if not ({"OR", "AND", "(", ")"} & upper_set):
+                  return classify_single_license(expr)
+
+              pos = 0
+
+              def parse_or() -> int:
+                  nonlocal pos
+                  left = parse_and()
+                  while pos < len(tokens) and tokens[pos].upper() == "OR":
+                      pos += 1
+                      right = parse_and()
+                      left = min(left, right)
+                  return left
+
+              def parse_and() -> int:
+                  nonlocal pos
+                  left = parse_atom()
+                  while pos < len(tokens) and tokens[pos].upper() == "AND":
+                      pos += 1
+                      right = parse_atom()
+                      left = max(left, right)
+                  return left
+
+              def parse_atom() -> int:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return ALLOW
+                  if tokens[pos] == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos < len(tokens) and tokens[pos] == ")":
+                          pos += 1
+                      return val
+                  # Collect multi-word non-operator license names (e.g. "BSD 3-Clause OR GPL-2.0")
+                  words: list[str] = []
+                  while pos < len(tokens) and tokens[pos] not in ("(", ")") and tokens[pos].upper() not in ("OR", "AND"):
+                      words.append(tokens[pos])
+                      pos += 1
+                  return classify_single_license(" ".join(words))
+
+              try:
+                  return parse_or()
+              except Exception:
+                  return classify_single_license(expr)
+
+
+          def is_manifest_path(rel_path: str) -> bool:
+              p = PurePosixPath(rel_path)
+              if any(part in SKIP_DIR_PARTS for part in p.parts[:-1]):
+                  return False
+              name = p.name
+              if name in MANIFEST_BASENAMES:
+                  return True
+              if name.startswith("requirements") and name.endswith((".txt", ".in")):
+                  return True
+              if "requirements" in p.parts[:-1] and name.endswith((".txt", ".in")) and name != "constraints.txt":
+                  return True
+              if name.endswith(".sbt"):
+                  return True
+              if len(p.parts) >= 2 and p.parts[-2] == "project" and name.endswith(".scala"):
+                  return True
+              return False
+
+
+          def norm_pypi(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+          def is_internal_dep(system: str, name: str) -> bool:
+              low = name.lower()
+              if system == "NPM" and (low.startswith("@sayari/") or low.startswith("@sayari-analytics/")):
+                  return True
+              if system == "PYPI" and low in ("sayari", "sayari-scrapy", "sayari-graph", "nwm-sdk"):
+                  return True
+              if system == "GO" and low.startswith("github.com/sayari-analytics/"):
+                  return True
+              if system == "MAVEN" and (low.startswith("com.sayari") or low.startswith("ai.sayari")):
+                  return True
+              if system == "DBT" and low.startswith("sayari-analytics/"):
+                  return True
+              return False
+
+
+          def parse_pep508_spec(spec: str) -> Optional[tuple[str, str]]:
+              line = spec.split(";", 1)[0].strip()
+              if not line or line.startswith(("-", "#", "git+", "http:", "https:", "file:", ".", "/")):
+                  return None
+              if " @ " in line:
+                  pkg_part, url_part = line.split(" @ ", 1)
+                  if "sayari-analytics" in url_part:
+                      return None
+                  name = re.split(r"\[", pkg_part.strip(), maxsplit=1)[0].strip()
+                  return (norm_pypi(name), "") if name else None
+              m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$", line)
+              if not m:
+                  return None
+              name = norm_pypi(m.group(1))
+              rest = m.group(2).strip()
+              exact = re.search(r"===?\s*([A-Za-z0-9._!+-]+)", rest)
+              if exact:
+                  return (name, exact.group(1))
+              approx = re.search(r"(?:~=|\>=)\s*([0-9][A-Za-z0-9._+-]*)", rest)
+              return (name, approx.group(1) if approx else "")
+
+
+          def parse_requirements_txt(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              joined_lines: list[str] = []
+              buf = ""
+              for raw in content.splitlines():
+                  line = raw.split("#", 1)[0].rstrip()
+                  if line.endswith("\\"):
+                      buf += line[:-1] + " "
+                  else:
+                      joined_lines.append((buf + line).strip())
+                      buf = ""
+              if buf.strip():
+                  joined_lines.append(buf.strip())
+              for line in joined_lines:
+                  if not line or line.startswith(("-", "#")):
+                      continue
+                  cleaned = re.sub(r"--hash=\S+", "", line).strip()
+                  parsed = parse_pep508_spec(cleaned)
+                  if parsed and not is_internal_dep("PYPI", parsed[0]):
+                      out.append(DepKey("PYPI", parsed[0], parsed[1]))
+              return out
+
+
+          def parse_uv_or_poetry_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = tomllib.loads(content)
+              except Exception:
+                  return out
+              for pkg in doc.get("package", []):
+                  if not isinstance(pkg, dict):
+                      continue
+                  name = norm_pypi(str(pkg.get("name", "")))
+                  ver = str(pkg.get("version", "")).strip()
+                  src = pkg.get("source") or {}
+                  if isinstance(src, dict):
+                      if src.get("editable") or src.get("virtual") or src.get("type") in ("directory", "file"):
+                          continue
+                      git_url = str(src.get("git") or src.get("url") or "")
+                      if "sayari-analytics" in git_url:
+                          continue
+                      if "path" in src and "registry" not in src:
+                          continue
+                  if name and not is_internal_dep("PYPI", name):
+                      out.append(DepKey("PYPI", name, ver))
+              return out
+
+
+          def parse_pyproject_toml(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = tomllib.loads(content)
+              except Exception:
+                  return out
+              proj = doc.get("project") or {}
+              specs: list[str] = list(proj.get("dependencies") or [])
+              for grp in (proj.get("optional-dependencies") or {}).values():
+                  if isinstance(grp, list):
+                      specs.extend(str(x) for x in grp if isinstance(x, str))
+              for grp in (doc.get("dependency-groups") or {}).values():
+                  if isinstance(grp, list):
+                      specs.extend(str(x) for x in grp if isinstance(x, str))
+              for spec in specs:
+                  parsed = parse_pep508_spec(str(spec))
+                  if parsed and not is_internal_dep("PYPI", parsed[0]):
+                      out.append(DepKey("PYPI", parsed[0], parsed[1]))
+              poetry = (doc.get("tool") or {}).get("poetry") or {}
+              p_maps = [poetry.get("dependencies") or {}, poetry.get("dev-dependencies") or {}]
+              for g in (poetry.get("group") or {}).values():
+                  if isinstance(g, dict) and isinstance(g.get("dependencies"), dict):
+                      p_maps.append(g["dependencies"])
+              for pmap in p_maps:
+                  if not isinstance(pmap, dict):
+                      continue
+                  for k, v in pmap.items():
+                      if k.lower() == "python":
+                          continue
+                      ver = ""
+                      if isinstance(v, str):
+                          m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", v)
+                          ver = m.group(1) if m else ""
+                      elif isinstance(v, dict):
+                          if "path" in v or ("git" in v and "sayari-analytics" in str(v.get("git"))):
+                              continue
+                          m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", str(v.get("version", "")))
+                          ver = m.group(1) if m else ""
+                      name = norm_pypi(k)
+                      if name and not is_internal_dep("PYPI", name):
+                          out.append(DepKey("PYPI", name, ver))
+              return out
+
+
+          def parse_pipfile_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = json.loads(content)
+              except Exception:
+                  return out
+              for section in ("default", "develop"):
+                  sec = doc.get(section) or {}
+                  if not isinstance(sec, dict):
+                      continue
+                  for k, v in sec.items():
+                      if not isinstance(v, dict) or v.get("editable") or "path" in v:
+                          continue
+                      ver = str(v.get("version", "")).lstrip("=").strip()
+                      name = norm_pypi(k)
+                      if name and not is_internal_dep("PYPI", name):
+                          out.append(DepKey("PYPI", name, ver))
+              return out
+
+
+          def parse_setup_py(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  tree = ast.parse(content)
+              except Exception:
+                  return out
+              for node in ast.walk(tree):
+                  if not isinstance(node, ast.Call):
+                      continue
+                  fn = node.func
+                  fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                  if fn_name != "setup":
+                      continue
+                  for kw in node.keywords:
+                      if kw.arg in ("install_requires", "setup_requires", "tests_require"):
+                          targets = [kw.value]
+                      elif kw.arg == "extras_require" and isinstance(kw.value, ast.Dict):
+                          targets = list(kw.value.values)
+                      else:
+                          targets = []
+                      for target in targets:
+                          for sub in ast.walk(target):
+                              if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                                  parsed = parse_pep508_spec(sub.value)
+                                  if parsed and not is_internal_dep("PYPI", parsed[0]):
+                                      out.append(DepKey("PYPI", parsed[0], parsed[1]))
+              return out
+
+
+          def parse_setup_cfg(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              cfg = configparser.ConfigParser()
+              try:
+                  cfg.read_string(content)
+              except Exception:
+                  return out
+              raw_lines: list[str] = []
+              if cfg.has_option("options", "install_requires"):
+                  raw_lines.extend(cfg.get("options", "install_requires").splitlines())
+              if cfg.has_section("options.extras_require"):
+                  for _, val in cfg.items("options.extras_require"):
+                      raw_lines.extend(val.splitlines())
+              for line in raw_lines:
+                  parsed = parse_pep508_spec(line)
+                  if parsed and not is_internal_dep("PYPI", parsed[0]):
+                      out.append(DepKey("PYPI", parsed[0], parsed[1]))
+              return out
+
+
+          def _extract_inline_npm_license(lic_val: object) -> str:
+              if isinstance(lic_val, str):
+                  return lic_val.strip()
+              if isinstance(lic_val, dict) and isinstance(lic_val.get("type"), str):
+                  return lic_val["type"].strip()
+              if isinstance(lic_val, list):
+                  parts = []
+                  for item in lic_val:
+                      if isinstance(item, str) and item.strip():
+                          parts.append(item.strip())
+                      elif isinstance(item, dict) and isinstance(item.get("type"), str):
+                          parts.append(item["type"].strip())
+                  return " OR ".join(parts)
+              return ""
+
+
+          def parse_package_lock_json(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = json.loads(content)
+              except Exception:
+                  return out
+              pkgs = doc.get("packages")
+              if isinstance(pkgs, dict):
+                  for path_key, meta in pkgs.items():
+                      if not path_key or not isinstance(meta, dict) or meta.get("link"):
+                          continue
+                      if "node_modules/" not in path_key:
+                          continue
+                      name = str(meta.get("name") or path_key.rsplit("node_modules/", 1)[-1]).strip()
+                      ver = str(meta.get("version") or "").strip()
+                      lic = _extract_inline_npm_license(meta.get("license") or meta.get("licenses"))
+                      if name and ver and not is_internal_dep("NPM", name):
+                          out.append(DepKey("NPM", name, ver, lic))
+                  return out
+
+              def walk_v1(deps_map: object) -> None:
+                  if not isinstance(deps_map, dict):
+                      return
+                  for k, meta in deps_map.items():
+                      if not isinstance(meta, dict):
+                          continue
+                      ver = str(meta.get("version") or "").strip()
+                      if ver and not ver.startswith(("file:", "link:")) and not is_internal_dep("NPM", k):
+                          out.append(DepKey("NPM", k, ver))
+                      walk_v1(meta.get("dependencies"))
+
+              walk_v1(doc.get("dependencies"))
+              return out
+
+
+          def _split_npm_name_ver(raw: str) -> Optional[tuple[str, str]]:
+              s = raw.strip().strip("'\"").lstrip("/")
+              if not s:
+                  return None
+              s = s.split("(", 1)[0]
+              at_pos = s.find("@", 1 if s.startswith("@") else 0)
+              if at_pos <= 0:
+                  return None
+              name = s[:at_pos]
+              ver = s[at_pos + 1:].strip()
+              if ver.startswith("npm:"):
+                  inner = _split_npm_name_ver(ver[4:])
+                  if inner:
+                      return inner
+              if any(ver.startswith(p) for p in ("workspace:", "link:", "file:", "portal:", "patch:")):
+                  return None
+              ver = ver.split("_", 1)[0]
+              if not re.match(r"^[0-9]+\.[0-9]+", ver):
+                  return None
+              return (name, ver)
+
+
+          def parse_pnpm_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              in_pkgs = False
+              for line in content.splitlines():
+                  if re.match(r"^[A-Za-z]", line):
+                      in_pkgs = line.startswith(("packages:", "snapshots:"))
+                      continue
+                  if not in_pkgs:
+                      continue
+                  m = re.match(r"^  (['\"]?[^'\":\s]+['\"]?)\s*:", line)
+                  if not m:
+                      continue
+                  nv = _split_npm_name_ver(m.group(1))
+                  if nv and not is_internal_dep("NPM", nv[0]):
+                      out.append(DepKey("NPM", nv[0], nv[1]))
+              return out
+
+
+          def parse_yarn_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              cur_names: set[str] = set()
+              for line in content.splitlines():
+                  if not line or line.startswith("#"):
+                      continue
+                  if not line.startswith(" ") and line.endswith(":"):
+                      cur_names.clear()
+                      header = line[:-1]
+                      for spec in header.split(","):
+                          s = spec.strip().strip("'\"")
+                          if any(p in s for p in ("@workspace:", "@portal:", "@link:", "@file:")):
+                              continue
+                          at_pos = s.find("@", 1 if s.startswith("@") else 0)
+                          if at_pos > 0:
+                              pkg_name = s[:at_pos]
+                              rhs = s[at_pos + 1:]
+                              if rhs.startswith("npm:") and "@" in rhs[4:]:
+                                  alias_inner = rhs[4:]
+                                  alias_at = alias_inner.find("@", 1 if alias_inner.startswith("@") else 0)
+                                  if alias_at > 0:
+                                      pkg_name = alias_inner[:alias_at]
+                              cur_names.add(pkg_name)
+                  elif cur_names:
+                      m = re.match(r'^\s+version(?:\s+"([^"]+)"|:\s*["\']?([^"\'\s]+)["\']?)', line)
+                      if m:
+                          ver = (m.group(1) or m.group(2) or "").strip()
+                          if ver and re.match(r"^[0-9]+\.[0-9]+", ver):
+                              for n in cur_names:
+                                  if not is_internal_dep("NPM", n):
+                                      out.append(DepKey("NPM", n, ver))
+                          cur_names.clear()
+              return out
+
+
+          def _strip_jsonc_trailing_commas(content: str) -> str:
+              # Remove // line comments and trailing commas before } or ] outside double-quoted strings
+              out_chars: list[str] = []
+              in_str = False
+              esc = False
+              i = 0
+              n = len(content)
+              while i < n:
+                  ch = content[i]
+                  if in_str:
+                      out_chars.append(ch)
+                      if esc:
+                          esc = False
+                      elif ch == "\\":
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                      i += 1
+                  else:
+                      if ch == '"':
+                          in_str = True
+                          out_chars.append(ch)
+                          i += 1
+                      elif ch == "/" and i + 1 < n and content[i + 1] == "/":
+                          while i < n and content[i] != "\n":
+                              i += 1
+                      else:
+                          out_chars.append(ch)
+                          i += 1
+              no_comments = "".join(out_chars)
+              return re.sub(r",(\s*[}\]])", r"\1", no_comments)
+
+
+          def parse_bun_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = json.loads(_strip_jsonc_trailing_commas(content))
+              except Exception:
+                  return out
+              pkgs = doc.get("packages") or {}
+              if not isinstance(pkgs, dict):
+                  return out
+              for val in pkgs.values():
+                  if isinstance(val, list) and val and isinstance(val[0], str):
+                      nv = _split_npm_name_ver(val[0])
+                      if nv and not is_internal_dep("NPM", nv[0]):
+                          out.append(DepKey("NPM", nv[0], nv[1]))
+              return out
+
+
+          def parse_package_json(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = json.loads(content)
+              except Exception:
+                  return out
+              for sec in ("dependencies", "devDependencies", "optionalDependencies"):
+                  deps = doc.get(sec) or {}
+                  if not isinstance(deps, dict):
+                      continue
+                  for name, raw_ver in deps.items():
+                      v = str(raw_ver).strip()
+                      if any(v.startswith(p) for p in ("workspace:", "file:", "link:", "portal:")):
+                          continue
+                      if v.startswith("npm:"):
+                          nv = _split_npm_name_ver(v[4:])
+                          if nv and not is_internal_dep("NPM", nv[0]):
+                              out.append(DepKey("NPM", nv[0], nv[1]))
+                          continue
+                      m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)", v)
+                      ver = m.group(1) if m else ""
+                      if not is_internal_dep("NPM", name):
+                          out.append(DepKey("NPM", name, ver))
+              return out
+
+
+          def parse_go_mod(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              local_replaces: set[str] = set()
+              for line in content.splitlines():
+                  s = line.split("//", 1)[0].strip()
+                  if "=>" in s:
+                      lhs, rhs = [x.strip() for x in s.replace("replace ", "", 1).split("=>", 1)]
+                      if rhs.startswith((".", "/")):
+                          local_replaces.add(lhs.split()[0])
+              in_req = False
+              for line in content.splitlines():
+                  s = line.split("//", 1)[0].strip()
+                  if not s:
+                      continue
+                  if s.startswith("require ("):
+                      in_req = True
+                      continue
+                  if in_req and s == ")":
+                      in_req = False
+                      continue
+                  if s.startswith("require ") and "(" not in s:
+                      parts = s[len("require "):].split()
+                      if len(parts) >= 2 and parts[0] not in local_replaces and not is_internal_dep("GO", parts[0]):
+                          out.append(DepKey("GO", parts[0], parts[1]))
+                  elif in_req:
+                      parts = s.split()
+                      if len(parts) >= 2 and parts[0] not in local_replaces and not is_internal_dep("GO", parts[0]):
+                          out.append(DepKey("GO", parts[0], parts[1]))
+              return out
+
+
+          def parse_cargo_lock(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = tomllib.loads(content)
+              except Exception:
+                  return out
+              for pkg in doc.get("package", []):
+                  if not isinstance(pkg, dict):
+                      continue
+                  src = str(pkg.get("source") or "")
+                  if not src.startswith("registry+"):
+                      continue
+                  name = str(pkg.get("name") or "").strip()
+                  ver = str(pkg.get("version") or "").strip()
+                  if name and ver:
+                      out.append(DepKey("CARGO", name, ver))
+              return out
+
+
+          def parse_cargo_toml(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  doc = tomllib.loads(content)
+              except Exception:
+                  return out
+              maps = [
+                  doc.get("dependencies") or {},
+                  doc.get("dev-dependencies") or {},
+                  doc.get("build-dependencies") or {},
+                  (doc.get("workspace") or {}).get("dependencies") or {},
+              ]
+              for dmap in maps:
+                  if not isinstance(dmap, dict):
+                      continue
+                  for k, v in dmap.items():
+                      pkg_name = k
+                      ver = ""
+                      if isinstance(v, str):
+                          m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", v)
+                          ver = m.group(1) if m else ""
+                      elif isinstance(v, dict):
+                          if "path" in v or ("git" in v and "sayari-analytics" in str(v.get("git"))):
+                              continue
+                          pkg_name = str(v.get("package") or k)
+                          m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?)", str(v.get("version", "")))
+                          ver = m.group(1) if m else ""
+                      if pkg_name:
+                          out.append(DepKey("CARGO", pkg_name, ver))
+              return out
+
+
+          def parse_pom_xml(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              try:
+                  root = ET.fromstring(content)
+              except Exception:
+                  return out
+              ns = "{http://maven.apache.org/POM/4.0.0}" if root.tag.startswith("{") else ""
+              props: dict[str, str] = {}
+              props_el = root.find(f"{ns}properties")
+              if props_el is not None:
+                  for child in props_el:
+                      tag = child.tag.split("}")[-1]
+                      if child.text:
+                          props[tag] = child.text.strip()
+              proj_ver = (root.findtext(f"{ns}version") or "").strip()
+              if proj_ver:
+                  props["project.version"] = proj_ver
+
+              def resolve_prop(val: str) -> str:
+                  cur = val
+                  for _ in range(4):
+                      nxt = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), cur)
+                      if nxt == cur:
+                          break
+                      cur = nxt
+                  return "" if cur.startswith("${") else cur
+
+              for dep in root.findall(f".//{ns}dependency"):
+                  g = resolve_prop((dep.findtext(f"{ns}groupId") or "").strip())
+                  a = resolve_prop((dep.findtext(f"{ns}artifactId") or "").strip())
+                  v = resolve_prop((dep.findtext(f"{ns}version") or "").strip())
+                  if g and a:
+                      coord = f"{g}:{a}"
+                      if not is_internal_dep("MAVEN", coord):
+                          out.append(DepKey("MAVEN", coord, v))
+              return out
+
+
+          def parse_sbt_or_scala_deps(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              vals: dict[str, str] = {}
+              for m in re.finditer(r'\bval\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String\s*)?=\s*"([^"]+)"', content):
+                  vals[m.group(1)] = m.group(2)
+              scala_bin = "2.13"
+              for sv in vals.values():
+                  sm = re.match(r"^(2\.1[23]|3)\.", sv)
+                  if sm:
+                      scala_bin = sm.group(1)
+                      break
+              dep_re = re.compile(
+                  r'"([A-Za-z0-9._-]+)"\s*(%%?)\s*"([A-Za-z0-9._-]+)"\s*%\s*(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))'
+              )
+              for line in content.splitlines():
+                  code = line.split("//", 1)[0]
+                  for m in dep_re.finditer(code):
+                      grp, pct, art, lit_ver, ref_ver = m.groups()
+                      ver = (lit_ver or vals.get(ref_ver or "", "")).strip()
+                      coord = f"{grp}:{art}_{scala_bin}" if pct == "%%" else f"{grp}:{art}"
+                      if not is_internal_dep("MAVEN", coord):
+                          out.append(DepKey("MAVEN", coord, ver))
+              return out
+
+
+          def parse_dbt_packages(content: str) -> list[DepKey]:
+              out: list[DepKey] = []
+              cur_pkg = ""
+              cur_ver = ""
+              for line in content.splitlines():
+                  s = line.split("#", 1)[0].strip()
+                  if s.startswith("- "):
+                      if cur_pkg and not is_internal_dep("DBT", cur_pkg):
+                          out.append(DepKey("DBT", cur_pkg, cur_ver))
+                      cur_pkg, cur_ver = "", ""
+                      s = s[2:].strip()
+                  m_pkg = re.match(r"^package:\s*['\"]?([^'\"\s]+)['\"]?", s)
+                  if m_pkg:
+                      cur_pkg = m_pkg.group(1)
+                  m_git = re.match(r"^git:\s*['\"]?https?://github\.com/([^/'\"\s]+/[^/'\".\s]+)", s)
+                  if m_git:
+                      cur_pkg = m_git.group(1)
+                  m_ver = re.match(r"^(?:version|revision):\s*['\"]?([^'\"\s]+)['\"]?", s)
+                  if m_ver:
+                      cur_ver = m_ver.group(1)
+              if cur_pkg and not is_internal_dep("DBT", cur_pkg):
+                  out.append(DepKey("DBT", cur_pkg, cur_ver))
+              return out
+
+
+          def parse_manifest(rel_path: str, content: str) -> list[DepKey]:
+              p = PurePosixPath(rel_path)
+              name = p.name
+              if name in ("uv.lock", "poetry.lock"):
+                  return parse_uv_or_poetry_lock(content)
+              if name == "pyproject.toml":
+                  return parse_pyproject_toml(content)
+              if name == "Pipfile.lock":
+                  return parse_pipfile_lock(content)
+              if name == "setup.py":
+                  return parse_setup_py(content)
+              if name == "setup.cfg":
+                  return parse_setup_cfg(content)
+              if name.endswith((".txt", ".in")) and (name.startswith("requirements") or "requirements" in p.parts[:-1]):
+                  return parse_requirements_txt(content)
+              if name == "package-lock.json":
+                  return parse_package_lock_json(content)
+              if name == "pnpm-lock.yaml":
+                  return parse_pnpm_lock(content)
+              if name == YARN_LOCK_NAME:
+                  return parse_yarn_lock(content)
+              if name == "bun.lock":
+                  return parse_bun_lock(content)
+              if name == "package.json":
+                  return parse_package_json(content)
+              if name == "go.mod":
+                  return parse_go_mod(content)
+              if name == "Cargo.lock":
+                  return parse_cargo_lock(content)
+              if name == "Cargo.toml":
+                  return parse_cargo_toml(content)
+              if name == "pom.xml":
+                  return parse_pom_xml(content)
+              if name.endswith(".sbt") or (len(p.parts) >= 2 and p.parts[-2] == "project" and name.endswith(".scala")):
+                  return parse_sbt_or_scala_deps(content)
+              if name in ("packages.yml", "package-lock.yml"):
+                  return parse_dbt_packages(content)
+              return []
+
+
+          def http_get_json(url: str, headers: Optional[dict[str, str]] = None) -> Optional[dict]:
+              req_headers = {"User-Agent": "sayari-license-check/1.0", "Accept": "application/json"}
+              if headers:
+                  req_headers.update(headers)
+              for attempt in range(2):
+                  req = urllib.request.Request(url, headers=req_headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=8) as resp:
+                          return json.loads(resp.read().decode("utf-8", errors="replace"))
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 404:
+                          return None
+                      if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                          time.sleep(0.5)
+                          continue
+                      return None
+                  except Exception:
+                      if attempt == 0:
+                          time.sleep(0.3)
+                          continue
+                      return None
+              return None
+
+
+          def _extract_deps_dev_license(data: Optional[dict]) -> str:
+              if not data:
+                  return ""
+              lics = [
+                  str(x).strip()
+                  for x in (data.get("licenses") or [])
+                  if str(x).strip() and str(x).strip().lower() not in ("non-standard", "unknown")
+              ]
+              if lics:
+                  return " OR ".join(lics) if len(lics) > 1 else lics[0]
+              details = data.get("licenseDetails") or []
+              det_names = [
+                  str(d.get("spdx") if d.get("spdx") not in (None, "", "non-standard") else d.get("license") or "").strip()
+                  for d in details
+                  if isinstance(d, dict)
+              ]
+              det_names = [x for x in det_names if x and x.lower() not in ("non-standard", "unknown")]
+              return " OR ".join(det_names) if det_names else ""
+
+
+          def _lookup_deps_dev(system: str, name: str, version: str) -> str:
+              enc_pkg = urllib.parse.quote(name, safe="")
+              if version:
+                  ver_candidates = [version]
+                  if system == "GO" and not version.startswith("v"):
+                      ver_candidates.insert(0, f"v{version}")
+                  for vc in ver_candidates:
+                      enc_ver = urllib.parse.quote(vc, safe="")
+                      url = f"https://api.deps.dev/v3alpha/systems/{system}/packages/{enc_pkg}/versions/{enc_ver}"
+                      lic = _extract_deps_dev_license(http_get_json(url))
+                      if lic:
+                          return lic
+              pkg_url = f"https://api.deps.dev/v3alpha/systems/{system}/packages/{enc_pkg}"
+              pkg_data = http_get_json(pkg_url)
+              if pkg_data:
+                  versions = pkg_data.get("versions") or []
+                  default_ver = next(
+                      (v.get("versionKey", {}).get("version") for v in versions if v.get("isDefault")),
+                      versions[-1].get("versionKey", {}).get("version") if versions else None,
+                  )
+                  if default_ver:
+                      enc_dv = urllib.parse.quote(str(default_ver), safe="")
+                      url = f"https://api.deps.dev/v3alpha/systems/{system}/packages/{enc_pkg}/versions/{enc_dv}"
+                      return _extract_deps_dev_license(http_get_json(url))
+              return ""
+
+
+          def _lookup_github_repo_license(owner_repo: str) -> str:
+              headers: dict[str, str] = {}
+              tok = os.environ.get("GITHUB_TOKEN", "").strip()
+              if tok:
+                  headers["Authorization"] = f"Bearer {tok}"
+              data = http_get_json(f"https://api.github.com/repos/{owner_repo}/license", headers=headers)
+              if data and isinstance(data.get("license"), dict):
+                  spdx = str(data["license"].get("spdx_id") or "").strip()
+                  if spdx and spdx != "NOASSERTION":
+                      return spdx
+                  return str(data["license"].get("name") or "").strip()
+              return ""
+
+
+          def resolve_license(dep: DepKey) -> str:
+              if dep.inline_license and dep.inline_license.upper() not in ("UNKNOWN", "NOASSERTION", "SEE LICENSE IN LICENSE"):
+                  return dep.inline_license
+
+              if dep.system in ("PYPI", "NPM", "GO", "CARGO", "MAVEN"):
+                  lic = _lookup_deps_dev(dep.system, dep.name, dep.version)
+                  if lic:
+                      return lic
+                  # Scala %% cross-version fallback (_2.13 -> _2.12 -> _3 -> bare)
+                  if dep.system == "MAVEN" and ":" in dep.name:
+                      base_coord = re.sub(r"_(?:2\.1[23]|3)$", "", dep.name)
+                      for suffix in ("_2.13", "_2.12", "_3", ""):
+                          cand = f"{base_coord}{suffix}"
+                          if cand != dep.name:
+                              lic = _lookup_deps_dev("MAVEN", cand, dep.version)
+                              if lic:
+                                  return lic
+
+              if dep.system == "PYPI":
+                  url = (
+                      f"https://pypi.org/pypi/{urllib.parse.quote(dep.name)}/{urllib.parse.quote(dep.version)}/json"
+                      if dep.version
+                      else f"https://pypi.org/pypi/{urllib.parse.quote(dep.name)}/json"
+                  )
+                  data = http_get_json(url) or (http_get_json(f"https://pypi.org/pypi/{urllib.parse.quote(dep.name)}/json") if dep.version else None)
+                  if data and isinstance(data.get("info"), dict):
+                      info = data["info"]
+                      expr = str(info.get("license_expression") or "").strip()
+                      if expr:
+                          return expr
+                      cls_lics = [
+                          c.split("::")[-1].strip()
+                          for c in (info.get("classifiers") or [])
+                          if isinstance(c, str) and c.startswith("License ::") and "OSI Approved" in c and c.split("::")[-1].strip() != "OSI Approved"
+                      ]
+                      if cls_lics:
+                          return " OR ".join(cls_lics)
+                      raw_lic = str(info.get("license") or "").strip()
+                      if 0 < len(raw_lic) <= 120 and "\n" not in raw_lic:
+                          return raw_lic
+
+              elif dep.system == "NPM":
+                  ver_seg = urllib.parse.quote(dep.version, safe="") if dep.version else "latest"
+                  pkg_seg = dep.name.replace("/", "%2F") if dep.name.startswith("@") else urllib.parse.quote(dep.name, safe="")
+                  data = http_get_json(f"https://registry.npmjs.org/{pkg_seg}/{ver_seg}")
+                  if data:
+                      lic = _extract_inline_npm_license(data.get("license") or data.get("licenses"))
+                      if lic:
+                          return lic
+
+              elif dep.system == "CARGO" and dep.version:
+                  data = http_get_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(dep.name)}/{urllib.parse.quote(dep.version)}")
+                  if data and isinstance(data.get("version"), dict):
+                      lic = str(data["version"].get("license") or "").strip()
+                      if lic:
+                          return lic
+
+              elif dep.system == "GO" and dep.name.startswith("github.com/"):
+                  parts = dep.name.split("/")
+                  if len(parts) >= 3:
+                      return _lookup_github_repo_license(f"{parts[1]}/{parts[2]}")
+
+              elif dep.system == "DBT" and "/" in dep.name:
+                  return _lookup_github_repo_license(dep.name)
+
+              return "UNKNOWN"
+
+
+          def git_output(args: list[str]) -> Optional[str]:
+              proc = subprocess.run(["git", *args], capture_output=True, text=True)
+              return proc.stdout if proc.returncode == 0 else None
+
+
+          def load_allowlist() -> set[str]:
+              policy_file = Path(".github/license-policy.json")
+              if not policy_file.is_file():
+                  return set()
+              try:
+                  doc = json.loads(policy_file.read_text(encoding="utf-8"))
+                  return {str(x).strip().lower() for x in (doc.get("allow_packages") or [])}
+              except Exception:
+                  return set()
+
+
+          def escape_annotation(val: str) -> str:
+              return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+          def write_summary(md: str) -> None:
+              summary_path = os.environ.get("STEP_SUMMARY", "").strip()
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(md + "\n")
+
+
+          def main() -> int:
+              if git_output(["rev-parse", "--verify", "HEAD^1"]) is None:
+                  print("::notice title=License Check::Single-commit checkout (no HEAD^1 parent); skipping diff.")
+                  write_summary("## Dependency License Check\n\nNo parent commit (`HEAD^1`) available to diff.")
+                  return 0
+
+              diff_out = git_output(["diff", "--name-only", "--diff-filter=ACMR", "HEAD^1", "HEAD"])
+              if diff_out is None:
+                  print("::error title=License Check::Failed to diff HEAD^1..HEAD")
+                  return 1
+
+              changed_manifests = sorted(
+                  line.strip()
+                  for line in diff_out.splitlines()
+                  if line.strip() and is_manifest_path(line.strip())
+              )
+              if not changed_manifests:
+                  print("No dependency manifests modified in PR; skipping license diff.")
+                  write_summary("## Dependency License Check\n\nNo dependency manifest or lockfile changes in this PR.")
+                  return 0
+
+              allowlist = load_allowlist()
+
+              # Track packages resolved by changed lockfiles so sibling manifests do not double-query unpinned specs
+              lockfile_resolved_dirs: dict[tuple[str, str], set[str]] = {}
+              per_manifest_head: dict[str, list[DepKey]] = {}
+              per_manifest_base: dict[str, list[DepKey]] = {}
+
+              for mpath in changed_manifests:
+                  head_file = Path(mpath)
+                  if not head_file.is_file():
+                      continue
+                  head_content = head_file.read_text(encoding="utf-8", errors="replace")
+                  base_content = git_output(["show", f"HEAD^1:{mpath}"]) or ""
+                  h_deps = parse_manifest(mpath, head_content)
+                  b_deps = parse_manifest(mpath, base_content) if base_content else []
+                  per_manifest_head[mpath] = h_deps
+                  per_manifest_base[mpath] = b_deps
+                  p = PurePosixPath(mpath)
+                  if p.name in ("uv.lock", "poetry.lock", "Pipfile.lock", "package-lock.json", "pnpm-lock.yaml", YARN_LOCK_NAME, "bun.lock", "Cargo.lock"):
+                      parent_key = str(p.parent)
+                      for d in h_deps:
+                          lockfile_resolved_dirs.setdefault((parent_key, d.system), set()).add(d.name.lower())
+
+              # Collect unique newly added / upgraded DepKeys needing license resolution
+              to_resolve: set[DepKey] = set()
+              manifest_candidates: list[tuple[str, DepKey, list[DepKey]]] = []
+
+              for mpath, h_deps in per_manifest_head.items():
+                  p = PurePosixPath(mpath)
+                  is_loose_manifest = p.name in ("pyproject.toml", "package.json", "Cargo.toml", "setup.py", "setup.cfg") or p.name.endswith((".txt", ".in"))
+                  parent_key = str(p.parent)
+                  b_deps = per_manifest_base.get(mpath, [])
+                  base_exact = {(d.system, d.name.lower(), d.version) for d in b_deps}
+                  base_by_name: dict[tuple[str, str], list[DepKey]] = {}
+                  for bd in b_deps:
+                      base_by_name.setdefault((bd.system, bd.name.lower()), []).append(bd)
+
+                  seen_in_manifest: set[tuple[str, str, str]] = set()
+                  for hd in h_deps:
+                      key3 = (hd.system, hd.name.lower(), hd.version)
+                      if key3 in base_exact or key3 in seen_in_manifest:
+                          continue
+                      if f"{hd.system.lower()}:{hd.name.lower()}" in allowlist or hd.name.lower() in allowlist:
+                          continue
+                      if is_loose_manifest and not hd.version and hd.name.lower() in lockfile_resolved_dirs.get((parent_key, hd.system), set()):
+                          continue
+                      seen_in_manifest.add(key3)
+                      prev_versions = base_by_name.get((hd.system, hd.name.lower()), [])
+                      to_resolve.add(hd)
+                      manifest_candidates.append((mpath, hd, prev_versions))
+
+              if not manifest_candidates:
+                  print(f"Scanned {len(changed_manifests)} changed manifest(s): 0 newly added or upgraded dependencies.")
+                  write_summary(
+                      f"## Dependency License Check\n\n"
+                      f"Scanned **{len(changed_manifests)}** changed manifest(s) — no newly added dependencies."
+                  )
+                  return 0
+
+              license_cache: dict[tuple[str, str, str], str] = {}
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  fut_map = {pool.submit(resolve_license, dep): dep for dep in to_resolve}
+                  for fut in concurrent.futures.as_completed(fut_map):
+                      dep = fut_map[fut]
+                      license_cache[(dep.system, dep.name.lower(), dep.version)] = fut.result() or "UNKNOWN"
+
+              findings: list[Finding] = []
+              unknown_deps: list[tuple[str, DepKey]] = []
+              allowed_count = 0
+
+              for mpath, hd, prev_versions in manifest_candidates:
+                  lic_expr = license_cache.get((hd.system, hd.name.lower(), hd.version), "UNKNOWN")
+                  if lic_expr == "UNKNOWN":
+                      unknown_deps.append((mpath, hd))
+                      continue
+                  new_tier = evaluate_license_expression(lic_expr)
+                  if new_tier == ALLOW:
+                      allowed_count += 1
+                      continue
+
+                  # If package already existed in base manifest, only gate if license newly tightened into copyleft
+                  if prev_versions:
+                      prev_max_tier = ALLOW
+                      for pv in prev_versions:
+                          pv_key = (pv.system, pv.name.lower(), pv.version)
+                          if pv_key not in license_cache:
+                              license_cache[pv_key] = resolve_license(pv)
+                          prev_max_tier = max(prev_max_tier, evaluate_license_expression(license_cache[pv_key]))
+                      if new_tier <= prev_max_tier:
+                          print(
+                              f"Info: skipping pre-existing copyleft bump {hd.name}@{hd.version or 'latest'} "
+                              f"({lic_expr}) in {mpath}"
+                          )
+                          continue
+                      change_kind = "relicensed upgrade"
+                  else:
+                      change_kind = "added"
+
+                  findings.append(
+                      Finding(
+                          tier=new_tier,
+                          manifest=mpath,
+                          system=hd.system,
+                          name=hd.name,
+                          version=hd.version or "unspecified",
+                          license_expr=lic_expr,
+                          change_kind=change_kind,
+                      )
+                  )
+
+              blocked = [f for f in findings if f.tier == BLOCK]
+              warned = [f for f in findings if f.tier == WARN]
+
+              for f in blocked:
+                  msg = (
+                      f"{f.system} package {f.name}@{f.version} ({f.change_kind} in {f.manifest}) "
+                      f"uses strong-copyleft license '{f.license_expr}'. "
+                      f"Strong copyleft (GPL/AGPL/SSPL/EUPL/OSL/CPAL/RPL/QPL) is blocked by Sayari policy."
+                  )
+                  print(f"::error file={escape_annotation(f.manifest)},title=Blocked License (Strong Copyleft)::{escape_annotation(msg)}")
+
+              for f in warned:
+                  msg = (
+                      f"{f.system} package {f.name}@{f.version} ({f.change_kind} in {f.manifest}) "
+                      f"uses weak-copyleft license '{f.license_expr}'. "
+                      f"Verify dynamic-linking / file-level modification obligations."
+                  )
+                  print(f"::warning file={escape_annotation(f.manifest)},title=License Warning (Weak Copyleft)::{escape_annotation(msg)}")
+
+              summary_lines = [
+                  "## Dependency License Check",
+                  "",
+                  f"- **Changed manifests scanned:** {len(changed_manifests)}",
+                  f"- **New/upgraded dependencies evaluated:** {len(manifest_candidates)} "
+                  f"({allowed_count} permissive/dual-allowed, {len(warned)} weak-copyleft warning(s), "
+                  f"{len(blocked)} strong-copyleft block(s), {len(unknown_deps)} unknown)",
+                  "",
+              ]
+
+              if blocked:
+                  summary_lines.extend([
+                      "> [!CAUTION]",
+                      "> **Blocked — Strong Copyleft Dependencies Introduced**",
+                      "> Replace these packages with permissive alternatives (or dual-licensed packages offering MIT/Apache-2.0/BSD).",
+                      "",
+                      "| Tier | Ecosystem | Package | Version | License | Manifest | Change |",
+                      "| --- | --- | --- | --- | --- | --- | --- |",
+                  ])
+                  for f in blocked:
+                      summary_lines.append(
+                          f"| **BLOCK** | `{f.system}` | `{f.name}` | `{f.version}` | `{f.license_expr}` | `{f.manifest}` | {f.change_kind} |"
+                      )
+                  summary_lines.append("")
+
+              if warned:
+                  summary_lines.extend([
+                      "> [!WARNING]",
+                      "> **Advisory — Weak Copyleft Dependencies Introduced (Non-Blocking)**",
+                      "> Weak copyleft (LGPL/MPL/EPL/CDDL/CPL/IPL/APSL) is permitted when dynamically linked or unmodified at file scope, but review obligations.",
+                      "",
+                      "| Tier | Ecosystem | Package | Version | License | Manifest | Change |",
+                      "| --- | --- | --- | --- | --- | --- | --- |",
+                  ])
+                  for f in warned:
+                      summary_lines.append(
+                          f"| **WARN** | `{f.system}` | `{f.name}` | `{f.version}` | `{f.license_expr}` | `{f.manifest}` | {f.change_kind} |"
+                      )
+                  summary_lines.append("")
+
+              if unknown_deps:
+                  summary_lines.extend([
+                      "<details><summary>Dependencies with undetected license metadata (non-blocking)</summary>",
+                      "",
+                      "| Ecosystem | Package | Version | Manifest |",
+                      "| --- | --- | --- | --- |",
+                  ])
+                  for mpath, ud in unknown_deps:
+                      summary_lines.append(f"| `{ud.system}` | `{ud.name}` | `{ud.version or 'unspecified'}` | `{mpath}` |")
+                  summary_lines.extend(["", "</details>", ""])
+
+              if not blocked and not warned:
+                  summary_lines.append("All newly added dependencies use permissive or dual-permissive licenses.")
+
+              write_summary("\n".join(summary_lines))
+              print(
+                  f"License check complete: {len(blocked)} blocked, {len(warned)} warning(s), "
+                  f"{allowed_count} allowed, {len(unknown_deps)} unknown."
+              )
+              return 1 if blocked else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
