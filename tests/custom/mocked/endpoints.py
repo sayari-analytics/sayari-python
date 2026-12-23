@@ -1,9 +1,13 @@
 """The request contract of every generated API method.
 
 Each entry says how one SDK method must call the Sayari API: the HTTP method, the exact path, the query
-string, the JSON body, and which error statuses it turns into typed exceptions. The values come from the
-API reference (reference.md and https://documentation.sayari.com), not from reading the generated code, so a
-regeneration that changes a path, renames a query parameter or drops an error mapping fails these tests.
+string, the JSON body, and which error statuses it turns into typed exceptions.
+
+The table is a snapshot of the wire contract the SDK implements today (SDK version 0.1.44): paths, wire
+parameter names and documented error statuses were taken from the generated clients and written out here as
+literal data. It is a regression pin, not an independent spec: a regeneration that changes a path, renames a
+query parameter, changes body encoding or drops an error mapping fails these tests, and the reviewer then
+decides whether the change is intended and updates the entry.
 """
 
 import datetime as dt
