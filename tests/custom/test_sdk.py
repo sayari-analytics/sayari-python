@@ -8,6 +8,13 @@ from sayari.client import Sayari
 from sayari.environment import SayariEnvironment
 # from . import Connection, encode_record_id
 
+_HAVE_CREDENTIALS = bool(os.getenv("CLIENT_ID") and os.getenv("CLIENT_SECRET"))
+_LIVE_TESTS_REQUIRED = os.getenv("SAYARI_REQUIRE_LIVE_TESTS") == "1"
+pytestmark = pytest.mark.skipif(
+    not _HAVE_CREDENTIALS and not _LIVE_TESTS_REQUIRED,
+    reason="live API tests need CLIENT_ID and CLIENT_SECRET (set SAYARI_REQUIRE_LIVE_TESTS=1 to fail instead)",
+)
+
 
 # This fixture is used to set up the client for each test
 @pytest.fixture(scope="session")
