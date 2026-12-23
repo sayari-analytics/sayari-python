@@ -1,15 +1,3 @@
-"""Build the smallest JSON payload that satisfies a response type's schema.
-
-The SDK's response types are Pydantic models generated from the API definition. Writing a hand-made
-response body for every one of the ~76 endpoints would be large and would drift from the schema, so the
-endpoint contract tests build bodies from the JSON schema Pydantic derives for the declared return type.
-
-The payload holds only required properties. Arrays are empty, strings use a recognisable placeholder
-(or the first enum / const value), and unions take their first non-null branch. The result is plain JSON
-(dicts, lists, str, int, float, bool), so it goes through the same ``response.json()`` path as a real
-API response.
-"""
-
 import typing
 
 import pydantic
@@ -17,14 +5,15 @@ import pydantic
 PLACEHOLDER_STRING = "placeholder"
 PLACEHOLDER_DATE = "2024-01-31"
 PLACEHOLDER_DATETIME = "2024-01-31T12:00:00Z"
+MAX_SCHEMA_DEPTH = 50
 
 
 class UnsupportedSchema(Exception):
-    """Raised when a schema uses a construct this generator does not understand."""
+    pass
 
 
+# Bodies come from each return type's JSON schema so they cannot drift from the generated models.
 def minimal_instance(type_: typing.Any) -> typing.Any:
-    """Return a minimal JSON value that validates against ``type_``."""
     schema = pydantic.TypeAdapter(type_).json_schema(mode="validation")
     return _build(schema, schema.get("$defs", {}), depth=0)
 
@@ -47,7 +36,7 @@ def _is_null(schema: typing.Dict[str, typing.Any]) -> bool:
 
 
 def _build(schema: typing.Dict[str, typing.Any], defs: typing.Dict[str, typing.Any], depth: int) -> typing.Any:
-    if depth > 50:
+    if depth > MAX_SCHEMA_DEPTH:
         raise UnsupportedSchema("schema nesting too deep; a required property cycle cannot be satisfied")
     schema = _resolve(schema, defs)
 
@@ -102,6 +91,6 @@ def _build(schema: typing.Dict[str, typing.Any], defs: typing.Dict[str, typing.A
     if kind == "null":
         return None
     if kind is None:
-        # An unconstrained schema (typing.Any). Any JSON value validates; use a string.
+        # Unconstrained schema (typing.Any): any JSON value validates.
         return PLACEHOLDER_STRING
     raise UnsupportedSchema(f"unsupported schema type {kind!r}")

@@ -1,12 +1,3 @@
-"""Contract tests for every generated API method, sync and async.
-
-For each endpoint in ``endpoints.ENDPOINTS`` these check that the SDK:
-- sends the right HTTP method, path, query string, JSON body and auth headers;
-- parses a schema-valid 2xx body into the declared return type (or returns None for 204 endpoints);
-- turns each documented error status into its typed exception carrying the parsed error body;
-- turns any other status, or a body that is not JSON, into a plain ApiError instead of returning.
-"""
-
 import json
 import typing
 
@@ -23,6 +14,7 @@ from .schema_payloads import minimal_instance
 from .support import ALL_DOCUMENTED_STATUSES, ERROR_CASES, TEST_TOKEN, FakeApi, raised
 
 ENDPOINT_PARAMS = [pytest.param(e, id=e.id) for e in ENDPOINTS]
+PROXY_HTML_ERROR_PAGE = "<html>upstream timeout</html>"
 
 
 def _sync_call(client: BaseClient, endpoint: Endpoint) -> typing.Any:
@@ -66,18 +58,20 @@ def _assert_success_result(result: typing.Any, return_type: typing.Any, payload:
         assert result is None
         return
     assert isinstance(result, typing.get_origin(return_type) or return_type)
-    # Serialising the parsed model gives back exactly the payload the server sent: no field was dropped,
-    # renamed or coerced on the way in.
+    assert _serialised_back_to_wire(result, return_type) == payload
+
+
+def _serialised_back_to_wire(result: typing.Any, return_type: typing.Any) -> typing.Any:
     adapter = pydantic.TypeAdapter(return_type)
-    assert json.loads(adapter.dump_json(result, by_alias=True, exclude_unset=True)) == payload
+    return json.loads(adapter.dump_json(result, by_alias=True, exclude_unset=True))
 
 
 def _assert_error(excinfo: "pytest.ExceptionInfo[typing.Any]", endpoint: Endpoint, status: int) -> None:
     case = ERROR_CASES[status]
     err = raised(excinfo, ApiError)
     assert err.status_code == status
-    if status not in endpoint.statuses:
-        # Not documented for this endpoint: a plain ApiError with the raw JSON.
+    documented_for_endpoint = status in endpoint.statuses
+    if not documented_for_endpoint:
         assert type(err) is ApiError
         assert err.body == case.body
         return
@@ -125,14 +119,13 @@ class TestSyncEndpoints:
     def test_non_json_error_body_raises_api_error_with_text(
         self, api: FakeApi, client: BaseClient, endpoint: Endpoint
     ) -> None:
-        # A documented status whose body is not JSON (e.g. an HTML page from a proxy) must still raise.
-        api.queue_text(500, "<html>upstream timeout</html>", headers={"content-type": "text/html"})
+        api.queue_text(500, PROXY_HTML_ERROR_PAGE, headers={"content-type": "text/html"})
         with pytest.raises(ApiError) as excinfo:
             _sync_call(client, endpoint)
         err = raised(excinfo, ApiError)
         assert type(err) is ApiError
         assert err.status_code == 500
-        assert err.body == "<html>upstream timeout</html>"
+        assert err.body == PROXY_HTML_ERROR_PAGE
 
 
 class TestAsyncEndpoints:
@@ -173,17 +166,16 @@ class TestAsyncEndpoints:
     async def test_non_json_error_body_raises_api_error_with_text(
         self, api: FakeApi, async_client: AsyncBaseClient, endpoint: Endpoint
     ) -> None:
-        api.queue_text(500, "<html>upstream timeout</html>", headers={"content-type": "text/html"})
+        api.queue_text(500, PROXY_HTML_ERROR_PAGE, headers={"content-type": "text/html"})
         with pytest.raises(ApiError) as excinfo:
             await _async_call(async_client, endpoint)
         err = raised(excinfo, ApiError)
         assert type(err) is ApiError
         assert err.status_code == 500
-        assert err.body == "<html>upstream timeout</html>"
+        assert err.body == PROXY_HTML_ERROR_PAGE
 
 
 def test_endpoint_table_covers_every_public_api_method(client: BaseClient, async_client: AsyncBaseClient) -> None:
-    """A new endpoint added by regeneration must get a contract entry here; this fails until it does."""
     covered = {(e.resource, e.method) for e in ENDPOINTS}
     assert len(covered) == len(ENDPOINTS), "duplicate endpoint entries"
     for sdk in (client, async_client):
@@ -201,13 +193,13 @@ class TestPathParameters:
     def test_pre_encoded_record_id_reaches_the_wire_intact(self, api: FakeApi, client: BaseClient) -> None:
         api.queue_json(200, minimal_instance(GetRecordResponse))
         client.record.get_record(encode_record_id("src/rec 1"))
-        assert api.last.raw_path == "/v1/record/src%2Frec%201"
+        assert api.last.undecoded_path == "/v1/record/src%2Frec%201"
 
     @pytest.mark.xfail(strict=True, reason="generator bug: path parameters are interpolated without percent-encoding")
     def test_raw_record_id_with_slash_is_encoded_by_the_sdk(self, api: FakeApi, client: BaseClient) -> None:
         api.queue_json(200, minimal_instance(GetRecordResponse))
         client.record.get_record("src/rec")
-        assert api.last.raw_path == "/v1/record/src%2Frec"
+        assert api.last.undecoded_path == "/v1/record/src%2Frec"
 
 
 class TestMalformedErrorBodies:
@@ -225,7 +217,6 @@ class TestMalformedErrorBodies:
             client.entity.get_entity("ent_1")
 
     def test_malformed_untyped_error_body_passes_through(self, api: FakeApi, client: BaseClient) -> None:
-        # 400/401/429/500 bodies are typed Optional[Any], so any JSON is accepted as-is.
         api.queue_json(400, ["unexpected", "shape"])
         with pytest.raises(ApiError) as excinfo:
             client.entity.get_entity("ent_1")

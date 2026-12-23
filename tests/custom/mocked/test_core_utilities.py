@@ -1,5 +1,3 @@
-"""Generated ``sayari.core`` helpers: JSON encoding, datetime serialisation, wire aliases, files and streaming."""
-
 import dataclasses
 import datetime as dt
 import decimal
@@ -34,9 +32,7 @@ class Point:
     when: dt.date
 
 
-class Mapping:
-    """Not JSON-native, but convertible with dict()."""
-
+class DictConvertibleObject:
     def keys(self) -> typing.List[str]:
         return ["a"]
 
@@ -115,11 +111,10 @@ class TestJsonableEncoder:
         assert jsonable_encoder(model, custom_encoder={str: lambda s: s.upper()}) == {"TO": "2024-12-31".upper()}
 
     def test_fallbacks_for_mapping_and_plain_objects(self) -> None:
-        assert jsonable_encoder(Mapping()) == {"a": 1}
+        assert jsonable_encoder(DictConvertibleObject()) == {"a": 1}
         assert jsonable_encoder(PlainObject()) == {"name": "obj"}
 
     def test_decimal_is_encoded_as_exact_string(self) -> None:
-        # Falls through to pydantic's encoder, which keeps full precision as a string.
         assert jsonable_encoder(decimal.Decimal("1.50")) == "1.50"
 
     def test_unencodable_object_raises(self) -> None:
@@ -289,8 +284,6 @@ class TestHttpClient:
 
 
 class TestNetworkGuard:
-    """The package conftest must stop any request that is not mocked, so no test can reach a real server."""
-
     def test_sync_request_is_blocked(self) -> None:
         from .conftest import NetworkBlocked
 

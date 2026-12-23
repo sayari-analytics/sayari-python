@@ -1,11 +1,3 @@
-"""Retries, back-off, per-request options and timeouts, exercised through real SDK calls.
-
-The retry rules live in the generated ``core/http_client.py``. These tests pin what the SDK does today,
-including two behaviours that look like generator bugs. Those are written as strict xfails stating the
-behaviour a caller would expect, so a fix upstream turns them into failures that ask for the test to be
-promoted.
-"""
-
 import datetime as dt
 import email.utils
 import time
@@ -33,12 +25,13 @@ from .schema_payloads import minimal_instance
 from .support import BASE_URL, TEST_TOKEN, FakeApi, raised
 
 USAGE_OK = minimal_instance(UsageResponse)
+JITTER_FLOOR = 0.75
+SDK_INITIAL_RETRY_COUNTER = 2
 
 
-def _backoff_bounds(retries: int) -> typing.Tuple[float, float]:
-    """The jittered exponential back-off window for the given retry counter."""
+def _jittered_backoff_window(retries: int) -> typing.Tuple[float, float]:
     base = min(INITIAL_RETRY_DELAY_SECONDS * 2.0**retries, MAX_RETRY_DELAY_SECONDS)
-    return base * 0.75, base
+    return base * JITTER_FLOOR, base
 
 
 class TestSyncRetries:
@@ -55,8 +48,7 @@ class TestSyncRetries:
     def test_max_retries_up_to_two_never_retries(
         self, api: FakeApi, client: BaseClient, sleeps: typing.List[float], max_retries: int
     ) -> None:
-        # request() starts its retry counter at 2 and retries only while max_retries > counter, so the first
-        # two retries a caller asks for are swallowed. Pinned here; see the xfail below for the expectation.
+        # request() starts its retry counter at 2, so the first two retries are swallowed; see the strict xfail below.
         api.queue_json(503, {"message": "unavailable"})
         with pytest.raises(ApiError):
             client.info.get_usage(request_options={"max_retries": max_retries})
@@ -76,7 +68,7 @@ class TestSyncRetries:
         result = client.info.get_usage(request_options={"max_retries": 3})
         assert isinstance(result, UsageResponse)
         assert len(api.requests) == 2
-        low, high = _backoff_bounds(2)
+        low, high = _jittered_backoff_window(SDK_INITIAL_RETRY_COUNTER)
         assert len(sleeps) == 1 and low <= sleeps[0] <= high
 
     def test_persistent_rate_limit_exhausts_retries_then_raises_typed_error(
@@ -87,11 +79,11 @@ class TestSyncRetries:
             client.info.get_usage(request_options={"max_retries": 5})
         err = raised(excinfo, RateLimitExceeded)
         assert err.status_code == 429
-        # Counter runs 2, 3, 4: three retries on top of the first attempt.
-        assert len(api.requests) == 4
-        assert len(sleeps) == 3
-        for counter, delay in zip((2, 3, 4), sleeps):
-            low, high = _backoff_bounds(counter)
+        retry_counters = (2, 3, 4)
+        assert len(api.requests) == 1 + len(retry_counters)
+        assert len(sleeps) == len(retry_counters)
+        for counter, delay in zip(retry_counters, sleeps):
+            low, high = _jittered_backoff_window(counter)
             assert low <= delay <= high
 
     def test_backoff_is_capped(self, api: FakeApi, client: BaseClient, sleeps: typing.List[float]) -> None:
@@ -100,7 +92,7 @@ class TestSyncRetries:
             client.info.get_usage(request_options={"max_retries": 10})
         assert len(api.requests) == 9
         assert max(sleeps) <= MAX_RETRY_DELAY_SECONDS
-        assert sleeps[-1] >= MAX_RETRY_DELAY_SECONDS * 0.75
+        assert sleeps[-1] >= MAX_RETRY_DELAY_SECONDS * JITTER_FLOOR
 
     @pytest.mark.parametrize("status", [408, 409, 429, 500, 502, 503, 504, 520])
     def test_retryable_statuses(
@@ -145,7 +137,7 @@ class TestSyncRetries:
     ) -> None:
         api.queue_json(429, {"message": "slow down"}, headers={"retry-after": "120"}).queue_json(200, USAGE_OK)
         client.info.get_usage(request_options={"max_retries": 3})
-        low, high = _backoff_bounds(2)
+        low, high = _jittered_backoff_window(SDK_INITIAL_RETRY_COUNTER)
         assert len(sleeps) == 1 and low <= sleeps[0] <= high
 
 
@@ -157,7 +149,7 @@ class TestAsyncRetries:
         result = await async_client.info.get_usage(request_options={"max_retries": 3})
         assert isinstance(result, UsageResponse)
         assert len(api.requests) == 2
-        low, high = _backoff_bounds(2)
+        low, high = _jittered_backoff_window(SDK_INITIAL_RETRY_COUNTER)
         assert len(sleeps) == 1 and low <= sleeps[0] <= high
 
     async def test_no_retry_by_default(
@@ -228,12 +220,14 @@ class TestRetryAfterParsing:
     def test_retry_timeout_jitter_window(self) -> None:
         response = httpx.Response(503)
         for retries in range(6):
-            low, high = _backoff_bounds(retries)
+            low, high = _jittered_backoff_window(retries)
             assert low <= _retry_timeout(response, retries=retries) <= high
 
 
 class TestRequestOptions:
-    def test_additional_headers_and_query_parameters(self, api: FakeApi, client: BaseClient) -> None:
+    def test_additional_headers_and_query_parameters_extend_sdk_defaults(
+        self, api: FakeApi, client: BaseClient
+    ) -> None:
         api.queue_json(200, USAGE_OK)
         client.info.get_usage(
             from_=dt.date(2024, 2, 1),
@@ -245,7 +239,6 @@ class TestRequestOptions:
         sent = api.last
         assert sent.headers["x-request-id"] == "req-42"
         assert sorted(sent.query) == [("debug", "1"), ("from", "2024-02-01")]
-        # Caller headers are added to, not instead of, the SDK's own.
         assert sent.headers["authorization"] == f"Bearer {TEST_TOKEN}"
 
     def test_additional_headers_can_override_sdk_headers(self, api: FakeApi, client: BaseClient) -> None:

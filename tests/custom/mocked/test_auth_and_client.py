@@ -1,14 +1,3 @@
-"""OAuth token handling and the hand-written ``sayari.client`` module, all against a mocked API.
-
-``Sayari``/``AsyncSayari`` fetch their bearer token through an ``OAuthTokenProvider`` that builds its own
-``httpx.Client`` (it ignores the ``httpx_client`` passed in). ``connect_token_api`` reaches that provider and
-points its client at a second fake API, so the whole token-then-call flow runs without the network. The
-package conftest fails any request that is not mocked.
-
-Note on "token refresh": the SDK refreshes on expiry (expires_in minus a two-minute buffer). It does not
-re-authenticate when the API answers 401; that surfaces to the caller as ``Unauthorized``.
-"""
-
 import datetime as dt
 import queue
 import types
@@ -41,6 +30,7 @@ from .schema_payloads import minimal_instance
 from .support import BASE_URL, FakeApi, raised
 
 USAGE_OK = minimal_instance(UsageResponse)
+TOKEN_REFRESH_BUFFER = dt.timedelta(minutes=2)
 TOKEN_BODY = {
     "client_id": "my-client-id",
     "client_secret": "my-client-secret",
@@ -53,9 +43,7 @@ def token_response(token: str, expires_in: int = 3600) -> typing.Dict[str, typin
     return {"access_token": token, "expires_in": expires_in, "token_type": "Bearer"}
 
 
-class Clock:
-    """A controllable stand-in for ``datetime`` inside the token provider module."""
-
+class ManualClock:
     def __init__(self) -> None:
         self.now_value = dt.datetime(2024, 5, 1, 12, 0, 0)
 
@@ -67,8 +55,8 @@ class Clock:
 
 
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
-    c = Clock()
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
+    c = ManualClock()
     fake_dt = types.SimpleNamespace(datetime=types.SimpleNamespace(now=c.now), timedelta=dt.timedelta)
     monkeypatch.setattr("sayari.core.oauth_token_provider.dt", fake_dt)
     return c
@@ -80,7 +68,6 @@ def token_api() -> FakeApi:
 
 
 def token_provider_of(client: typing.Union[Sayari, AsyncSayari]) -> OAuthTokenProvider:
-    """The OAuthTokenProvider behind a client: its wrapper's token supplier is the bound ``get_token``."""
     token = client._client_wrapper._token
     assert isinstance(token, types.MethodType), f"expected a bound get_token, got {token!r}"
     provider = token.__self__
@@ -88,6 +75,7 @@ def token_provider_of(client: typing.Union[Sayari, AsyncSayari]) -> OAuthTokenPr
     return provider
 
 
+# The token provider builds its own httpx client and ignores the injected one, so point that client at the fake.
 def connect_token_api(client: typing.Union[Sayari, AsyncSayari], token_api: FakeApi) -> OAuthTokenProvider:
     provider = token_provider_of(client)
     provider._auth_client._client_wrapper.httpx_client.httpx_client = token_api.sync_client()
@@ -118,33 +106,36 @@ def provider_on(token_api: FakeApi) -> OAuthTokenProvider:
 
 
 class TestOAuthTokenProvider:
-    def test_fetches_token_with_client_credentials(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_fetches_token_with_client_credentials(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_json(200, token_response("tok-1"))
         assert provider_on(token_api).get_token() == "tok-1"
         sent = token_api.last
         assert (sent.method, sent.path) == ("POST", "/oauth/token")
         assert sent.json() == TOKEN_BODY
-        assert "authorization" not in sent.headers  # the token request itself is unauthenticated
+        assert "authorization" not in sent.headers
 
-    def test_caches_until_two_minutes_before_expiry(self, token_api: FakeApi, clock: Clock) -> None:
-        token_api.queue_json(200, token_response("tok-1", expires_in=600)).queue_json(200, token_response("tok-2"))
+    def test_caches_until_two_minutes_before_expiry(self, token_api: FakeApi, clock: ManualClock) -> None:
+        lifetime = dt.timedelta(minutes=10)
+        refresh_cutoff = lifetime - TOKEN_REFRESH_BUFFER
+        token_api.queue_json(200, token_response("tok-1", expires_in=int(lifetime.total_seconds())))
+        token_api.queue_json(200, token_response("tok-2"))
         provider = provider_on(token_api)
         assert provider.get_token() == "tok-1"
-        clock.advance(minutes=7, seconds=59)  # 8 minutes is the cut-off (10 minutes minus the buffer)
+        clock.advance(seconds=refresh_cutoff.total_seconds() - 1)
         assert provider.get_token() == "tok-1"
         assert len(token_api.requests) == 1
         clock.advance(seconds=2)
         assert provider.get_token() == "tok-2"
         assert len(token_api.requests) == 2
 
-    def test_token_shorter_than_buffer_is_fetched_every_time(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_token_shorter_than_buffer_is_fetched_every_time(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_json(200, token_response("short", expires_in=60))
         provider = provider_on(token_api)
         provider.get_token()
         provider.get_token()
         assert len(token_api.requests) == 2
 
-    def test_rejected_credentials_raise_unauthorized(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_rejected_credentials_raise_unauthorized(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_json(401, {"error": "access_denied", "error_description": "Unauthorized"})
         with pytest.raises(Unauthorized) as excinfo:
             provider_on(token_api).get_token()
@@ -152,7 +143,7 @@ class TestOAuthTokenProvider:
         assert err.status_code == 401
         assert err.body == {"error": "access_denied", "error_description": "Unauthorized"}
 
-    def test_bad_request_and_server_error(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_bad_request_and_server_error(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_json(400, {"error": "invalid_request"}).queue_json(500, {"error": "server"})
         provider = provider_on(token_api)
         with pytest.raises(BadRequest):
@@ -160,7 +151,7 @@ class TestOAuthTokenProvider:
         with pytest.raises(InternalServerError):
             provider.get_token()
 
-    def test_non_json_gateway_error_raises_api_error_with_text(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_non_json_gateway_error_raises_api_error_with_text(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_text(502, "Bad Gateway")
         with pytest.raises(ApiError) as excinfo:
             provider_on(token_api).get_token()
@@ -168,7 +159,7 @@ class TestOAuthTokenProvider:
         assert type(err) is ApiError
         assert (err.status_code, err.body) == (502, "Bad Gateway")
 
-    def test_failed_refresh_keeps_failing_until_auth_recovers(self, token_api: FakeApi, clock: Clock) -> None:
+    def test_failed_refresh_keeps_failing_until_auth_recovers(self, token_api: FakeApi, clock: ManualClock) -> None:
         token_api.queue_json(200, token_response("tok-1", expires_in=300))
         token_api.queue_json(503, {"message": "down"})
         token_api.queue_json(200, token_response("tok-2"))
@@ -182,7 +173,7 @@ class TestOAuthTokenProvider:
 
 class TestSayariTokenFlow:
     def test_first_call_fetches_token_then_sends_bearer(
-        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock
+        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("live-token"))
         api.queue_json(200, USAGE_OK)
@@ -191,7 +182,9 @@ class TestSayariTokenFlow:
         assert str(token_api.last.url) == f"{BASE_URL}/oauth/token"
         assert api.last.headers["authorization"] == "Bearer live-token"
 
-    def test_token_is_reused_across_calls(self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock) -> None:
+    def test_token_is_reused_across_calls(
+        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: ManualClock
+    ) -> None:
         token_api.queue_json(200, token_response("live-token"))
         api.queue_json(200, USAGE_OK)
         for _ in range(3):
@@ -200,7 +193,7 @@ class TestSayariTokenFlow:
         assert [r.headers["authorization"] for r in api.requests] == ["Bearer live-token"] * 3
 
     def test_expired_token_is_refreshed_before_next_call(
-        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock
+        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("first", expires_in=3600))
         token_api.queue_json(200, token_response("second", expires_in=3600))
@@ -211,7 +204,7 @@ class TestSayariTokenFlow:
         assert [r.headers["authorization"] for r in api.requests] == ["Bearer first", "Bearer second"]
 
     def test_token_failure_stops_the_api_call(
-        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock
+        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: ManualClock
     ) -> None:
         token_api.queue_json(401, {"error": "access_denied"})
         with pytest.raises(Unauthorized):
@@ -219,7 +212,7 @@ class TestSayariTokenFlow:
         assert api.requests == []
 
     def test_api_401_is_raised_without_reauthenticating(
-        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock
+        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("revoked"))
         api.queue_json(401, {"status": 401, "message": ["token revoked"], "success": False})
@@ -229,7 +222,7 @@ class TestSayariTokenFlow:
         assert len(api.requests) == 1
 
     async def test_async_client_uses_the_same_token_flow(
-        self, api: FakeApi, token_api: FakeApi, async_sayari: AsyncSayari, clock: Clock
+        self, api: FakeApi, token_api: FakeApi, async_sayari: AsyncSayari, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("async-token"))
         api.queue_json(200, USAGE_OK)
@@ -249,7 +242,7 @@ class TestClientConstruction:
         ],
     )
     def test_environment_sets_api_and_token_hosts(
-        self, environment: SayariEnvironment, expected: str, api: FakeApi, token_api: FakeApi, clock: Clock
+        self, environment: SayariEnvironment, expected: str, api: FakeApi, token_api: FakeApi, clock: ManualClock
     ) -> None:
         client = Sayari(
             client_id="my-client-id",
@@ -341,7 +334,7 @@ class TestCsvHelpers:
         assert encode_record_id(record_id) == expected
 
     def test_resolve_entity_sends_every_mapped_column_and_picks_top_score(
-        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
+        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload(("low", 10.0), ("best", 87.5), ("mid", 40.0)))
@@ -364,7 +357,7 @@ class TestCsvHelpers:
         )
 
     def test_resolve_entity_without_matches_returns_none(
-        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
+        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload())
@@ -372,9 +365,8 @@ class TestCsvHelpers:
         assert api.last.query == [("name", "Nobody")]
 
 
+# process_row normally runs in a forked worker; running it in-process lets coverage measure its logic.
 class TestProcessRow:
-    """``process_row`` normally runs in a forked worker; here it runs in-process so its logic is measured."""
-
     def run(self, client: Sayari, rows: typing.List[typing.List[str]], ignored: frozenset = frozenset()) -> list:
         todo: "queue.Queue[typing.Optional[list]]" = queue.Queue()
         results: "queue.Queue[typing.Optional[dict]]" = queue.Queue()
@@ -388,7 +380,7 @@ class TestProcessRow:
         return out
 
     def test_sorts_rows_into_risky_non_risky_and_unresolved(
-        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
+        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload(("ent_risky", 90.0)))
@@ -410,7 +402,7 @@ class TestProcessRow:
         ]
 
     def test_ignored_risk_factors_do_not_count(
-        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
+        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: ManualClock
     ) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload(("ent_c", 90.0)))
@@ -418,7 +410,9 @@ class TestProcessRow:
         out = self.run(sayari, [["Country Risk Co"]], frozenset({"cpi_score", "basel_aml"}))
         assert list(out[0]) == ["non_risky"]
 
-    def test_api_error_still_signals_done(self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock) -> None:
+    def test_api_error_still_signals_done(
+        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: ManualClock
+    ) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload(("ent_x", 90.0)))
         api.queue_json(404, {"status": 404, "message": ["gone"], "success": False})

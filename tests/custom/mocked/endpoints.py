@@ -1,14 +1,4 @@
-"""The request contract of every generated API method.
-
-Each entry says how one SDK method must call the Sayari API: the HTTP method, the exact path, the query
-string, the JSON body, and which error statuses it turns into typed exceptions.
-
-The table is a snapshot of the wire contract the SDK implements today (SDK version 0.1.44): paths, wire
-parameter names and documented error statuses were taken from the generated clients and written out here as
-literal data. It is a regression pin, not an independent spec: a regeneration that changes a path, renames a
-query parameter, changes body encoding or drops an error mapping fails these tests, and the reviewer then
-decides whether the change is intended and updates the entry.
-"""
+# Regression pin of SDK 0.1.44's wire contract, not an independent spec; update entries only for intended changes.
 
 import datetime as dt
 import typing
@@ -39,13 +29,13 @@ from sayari.trade.types.trade_filter_list import TradeFilterList
 
 Query = typing.List[typing.Tuple[str, str]]
 
-# Status sets shared by many endpoints.
-STD = (400, 401, 404, 405, 429, 500)
-STD_GATEWAY = (400, 401, 404, 405, 429, 500, 502, 520)
-SEARCH = (400, 401, 405, 406, 429, 500)
+STANDARD_STATUSES = (400, 401, 404, 405, 429, 500)
+STANDARD_AND_GATEWAY_STATUSES = (400, 401, 404, 405, 429, 500, 502, 520)
+SEARCH_STATUSES = (400, 401, 405, 406, 429, 500)
 
-P = "proj_1"  # project id
-PE = "pe_2"  # project entity id
+PROJECT_ID = "proj_1"
+PROJECT_ENTITY_ID = "pe_2"
+PROJECT_ENTITY_PATH = f"/v1/projects/{PROJECT_ID}/entities/{PROJECT_ENTITY_ID}"
 
 
 class Endpoint(typing.NamedTuple):
@@ -70,7 +60,7 @@ def ep(
     http_method: str,
     path: str,
     *args: typing.Any,
-    statuses: typing.Tuple[int, ...] = STD,
+    statuses: typing.Tuple[int, ...] = STANDARD_STATUSES,
     query: typing.Optional[Query] = None,
     json: typing.Any = None,
     **kwargs: typing.Any,
@@ -81,7 +71,6 @@ def ep(
 # One entry per line group reads as a table; keep the formatter from exploding it.
 # fmt: off
 ENDPOINTS: typing.List[Endpoint] = [
-    # attributes
     ep(
         "attributes", "post_attribute", "POST", "/v1/attribute",
         request=AddAttribute(entity="ent_1", type="name", value={"value": "ACME"}),
@@ -92,10 +81,12 @@ ENDPOINTS: typing.List[Endpoint] = [
         "attributes", "patch_attribute", "PATCH", "/v1/attribute/attr_1", "attr_1",
         request=UpdateAttribute(value={"value": "ACME Ltd"}, from_date="2020-01-01"),
         json={"value": {"value": "ACME Ltd"}, "from_date": "2020-01-01"},
-        statuses=STD_GATEWAY,
+        statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
-    ep("attributes", "delete_attribute", "DELETE", "/v1/attribute/attr_1", "attr_1", statuses=STD_GATEWAY),
-    # auth
+    ep(
+        "attributes", "delete_attribute", "DELETE", "/v1/attribute/attr_1", "attr_1",
+        statuses=STANDARD_AND_GATEWAY_STATUSES,
+    ),
     ep(
         "auth", "get_token", "POST", "/oauth/token",
         client_id="cid", client_secret="secret",
@@ -103,7 +94,6 @@ ENDPOINTS: typing.List[Endpoint] = [
               "grant_type": "client_credentials"},
         statuses=(400, 401, 500),
     ),
-    # entity
     ep(
         "entity", "get_entity", "GET", "/v1/entity/ent_1", "ent_1",
         relationships_limit=5, relationships_type="shareholder_of", relationships_start_date=dt.date(2020, 1, 2),
@@ -113,7 +103,6 @@ ENDPOINTS: typing.List[Endpoint] = [
                ("possibly_same_as.next", "tok")],
     ),
     ep("entity", "entity_summary", "GET", "/v1/entity_summary/ent_1", "ent_1"),
-    # info
     ep(
         "info", "get_usage", "GET", "/v1/usage",
         from_=dt.date(2024, 1, 1), to=dt.date(2024, 1, 31),
@@ -126,30 +115,29 @@ ENDPOINTS: typing.List[Endpoint] = [
         query=[("events", "/v1/entity"), ("events", "/v1/search/entity"), ("size", "10"), ("token", "next-page")],
         statuses=(400, 401, 404, 429, 500),
     ),
-    # metadata
     ep("metadata", "metadata", "GET", "/metadata", statuses=(400, 401, 429, 500)),
-    # negative news
     ep(
         "negative_news", "negative_news", "GET", "/v1/negative_news",
         name="ACME", topic="cyber", until=dt.date(2024, 6, 30),
         query=[("name", "ACME"), ("topic", "cyber"), ("until", "2024-06-30")],
         statuses=(400, 401, 404, 429, 500),
     ),
-    # notifications
     ep(
-        "notifications", "project_notifications", "GET", f"/v1/notifications/projects/{P}", P,
+        "notifications", "project_notifications", "GET", f"/v1/notifications/projects/{PROJECT_ID}", PROJECT_ID,
         limit=20, offset=40, sort="-date",
         query=[("limit", "20"), ("offset", "40"), ("sort", "-date")],
-        statuses=STD_GATEWAY,
+        statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
     ep(
         "notifications", "resource_notifications", "GET", "/v1/notifications/resources/res_1", "res_1",
-        limit=5, query=[("limit", "5")], statuses=STD_GATEWAY,
+        limit=5, query=[("limit", "5")], statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
-    ep("notifications", "delete_project_notifications", "DELETE", f"/v1/notifications/projects/{P}", P),
+    ep(
+        "notifications", "delete_project_notifications", "DELETE", f"/v1/notifications/projects/{PROJECT_ID}",
+        PROJECT_ID,
+    ),
     ep("notifications", "delete_entity_notifications", "DELETE", "/v1/notifications/entity/ent_1", "ent_1"),
     ep("notifications", "delete_resource_notifications", "DELETE", "/v1/notifications/resources/res_1", "res_1"),
-    # ontology
     ep("ontology", "get_ontology", "GET", "/v1/ontology"),
     ep("ontology", "get_attributes", "GET", "/v1/ontology/attributes", id=["name", "address"],
        query=[("id", "name"), ("id", "address")]),
@@ -180,7 +168,6 @@ ENDPOINTS: typing.List[Endpoint] = [
     ),
     ep("ontology", "get_source_types", "GET", "/v1/ontology/source_types", id=["company_registry"],
        query=[("id", "company_registry")]),
-    # project
     ep("project", "create_project", "POST", "/v1/projects", request=CreateProjectRequest(label="Q3 suppliers"),
        json={"label": "Q3 suppliers"}),
     ep(
@@ -188,47 +175,49 @@ ENDPOINTS: typing.List[Endpoint] = [
         limit=25, archived=False, type="supply_chain",
         query=[("limit", "25"), ("archived", "false"), ("type", "supply_chain")],
     ),
-    ep("project", "delete_project", "DELETE", f"/v1/projects/{P}", P),
-    # project entity
+    ep("project", "delete_project", "DELETE", f"/v1/projects/{PROJECT_ID}", PROJECT_ID),
     ep(
-        "project_entity", "create_project_entity", "POST", f"/v1/projects/{P}/entities/create", P,
+        "project_entity", "create_project_entity", "POST", f"/v1/projects/{PROJECT_ID}/entities/create", PROJECT_ID,
         request=CreateResolvedProjectEntityRequest(name=["ACME"], country=["USA"]), enable_llm_clean=True,
         query=[("enable_llm_clean", "true")], json={"name": ["ACME"], "country": ["USA"]},
     ),
     ep(
-        "project_entity", "get_project_entities", "GET", f"/v1/projects/{P}/entities", P,
+        "project_entity", "get_project_entities", "GET", f"/v1/projects/{PROJECT_ID}/entities", PROJECT_ID,
         limit=10, filter=ProjectEntitiesFilter(risk_category=["sanctions"], country=["USA", "CAN"]),
         query=[("limit", "10"), ("filter[risk_category]", "sanctions"), ("filter[country]", "USA"),
                ("filter[country]", "CAN")],
     ),
-    ep("project_entity", "get_project_entity", "GET", f"/v1/projects/{P}/entities/{PE}", P, PE),
+    ep("project_entity", "get_project_entity", "GET", PROJECT_ENTITY_PATH, PROJECT_ID, PROJECT_ENTITY_ID),
     ep(
-        "project_entity", "add_project_entity_matches", "POST", f"/v1/projects/{P}/entities/{PE}/matches", P, PE,
+        "project_entity", "add_project_entity_matches", "POST", f"{PROJECT_ENTITY_PATH}/matches",
+        PROJECT_ID, PROJECT_ENTITY_ID,
         request=UpdateProjectEntityMatchesBody(entity_ids=["ent_1", "ent_2"]),
         json={"entity_ids": ["ent_1", "ent_2"]},
     ),
     ep(
-        "project_entity", "replace_project_entity_matches", "PATCH", f"/v1/projects/{P}/entities/{PE}/matches",
-        P, PE, request=UpdateProjectEntityMatchesBody(entity_ids=["ent_3"]), json={"entity_ids": ["ent_3"]},
+        "project_entity", "replace_project_entity_matches", "PATCH", f"{PROJECT_ENTITY_PATH}/matches",
+        PROJECT_ID, PROJECT_ENTITY_ID,
+        request=UpdateProjectEntityMatchesBody(entity_ids=["ent_3"]), json={"entity_ids": ["ent_3"]},
     ),
-    ep("project_entity", "delete_project_entity", "DELETE", f"/v1/projects/{P}/entities/{PE}", P, PE),
+    ep("project_entity", "delete_project_entity", "DELETE", PROJECT_ENTITY_PATH, PROJECT_ID, PROJECT_ENTITY_ID),
     ep(
         "project_entity", "delete_project_entity_match", "DELETE",
-        f"/v1/projects/{P}/entities/{PE}/matches/match_9", P, PE, "match_9",
+        f"{PROJECT_ENTITY_PATH}/matches/match_9", PROJECT_ID, PROJECT_ENTITY_ID, "match_9",
     ),
     ep(
-        "project_entity", "project_entity_exists", "POST", f"/v1/projects/{P}/entities/exists", P,
+        "project_entity", "project_entity_exists", "POST", f"/v1/projects/{PROJECT_ID}/entities/exists", PROJECT_ID,
         request=ResolutionAttributes(name=["ACME"], identifier=["12345"]),
         json={"name": ["ACME"], "identifier": ["12345"]},
     ),
     ep(
-        "project_entity", "save_project_entity", "POST", f"/v1/projects/{P}/entities/save", P,
+        "project_entity", "save_project_entity", "POST", f"/v1/projects/{PROJECT_ID}/entities/save", PROJECT_ID,
         request=SaveProjectEntityBody(entity_ids=["ent_1"], attributes=ResolutionAttributes(name=["ACME"]),
                                       profile="corporate"),
         json={"entity_ids": ["ent_1"], "attributes": {"name": ["ACME"]}, "profile": "corporate"},
     ),
     ep(
-        "project_entity", "get_project_risk_changes", "GET", f"/v1/projects/{P}/entities/changes/risk", P,
+        "project_entity", "get_project_risk_changes", "GET", f"/v1/projects/{PROJECT_ID}/entities/changes/risk",
+        PROJECT_ID,
         limit=50, sort_date="desc", filter_from="2024-01-01", filter_risk_factor=["sanctioned", "pep"],
         query=[("limit", "50"), ("sort.date", "desc"), ("filter.from", "2024-01-01"),
                ("filter.risk_factor", "sanctioned"), ("filter.risk_factor", "pep")],
@@ -236,145 +225,140 @@ ENDPOINTS: typing.List[Endpoint] = [
     ),
     ep(
         "project_entity", "get_project_entity_risk_changes", "GET",
-        f"/v1/projects/{P}/entities/{PE}/changes/risk", P, PE,
+        f"{PROJECT_ENTITY_PATH}/changes/risk", PROJECT_ID, PROJECT_ENTITY_ID,
         filter_to="2024-12-31", filter_risk_category=["sanctions"],
         query=[("filter.to", "2024-12-31"), ("filter.risk_category", "sanctions")],
         statuses=(400, 401, 404, 405, 422, 429, 500),
     ),
-    ep("project_entity", "delete_project_risk_changes", "DELETE", f"/v1/projects/{P}/entities/changes/risk", P),
+    ep(
+        "project_entity", "delete_project_risk_changes", "DELETE", f"/v1/projects/{PROJECT_ID}/entities/changes/risk",
+        PROJECT_ID,
+    ),
     ep(
         "project_entity", "delete_project_entity_risk_changes", "DELETE",
-        f"/v1/projects/{P}/entities/{PE}/changes/risk", P, PE,
+        f"{PROJECT_ENTITY_PATH}/changes/risk", PROJECT_ID, PROJECT_ENTITY_ID,
     ),
     ep(
         "project_entity", "project_entity_supply_chain", "GET",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/upstream", P, PE,
+        f"{PROJECT_ENTITY_PATH}/supply_chain/upstream", PROJECT_ID, PROJECT_ENTITY_ID,
         product=["8471"], risk=["sanctioned"], max_depth=3, min_date="2023-01-01",
         query=[("product", "8471"), ("risk", "sanctioned"), ("min_date", "2023-01-01"), ("max_depth", "3")],
     ),
     ep(
         "project_entity", "get_project_entity_risk_summary", "GET",
-        f"/v1/projects/{P}/entities/{PE}/risk_summary", P, PE,
+        f"{PROJECT_ENTITY_PATH}/risk_summary", PROJECT_ID, PROJECT_ENTITY_ID,
         filter=ProjectEntityRiskSummaryFilters(risk_category=["sanctions", "export_controls"]),
         query=[("filter[risk_category]", "sanctions"), ("filter[risk_category]", "export_controls")],
     ),
     ep(
         "project_entity", "project_entity_supply_chain_summary", "GET",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/upstream_summary", P, PE,
+        f"{PROJECT_ENTITY_PATH}/supply_chain/upstream_summary", PROJECT_ID, PROJECT_ENTITY_ID,
         risk_factors=["sanctioned"], countries=["CHN"], limit=100,
         query=[("risk_factors", "sanctioned"), ("countries", "CHN"), ("limit", "100")],
     ),
-    # project entity attributes
     ep(
         "project_entity_attributes", "get_project_entity_attributes", "GET",
-        f"/v1/projects/{P}/entities/{PE}/attributes", P, PE,
+        f"{PROJECT_ENTITY_PATH}/attributes", PROJECT_ID, PROJECT_ENTITY_ID,
     ),
     ep(
         "project_entity_attributes", "create_project_entity_attribute", "POST",
-        f"/v1/projects/{P}/entities/{PE}/attributes", P, PE,
+        f"{PROJECT_ENTITY_PATH}/attributes", PROJECT_ID, PROJECT_ENTITY_ID,
         request=CreateProjectEntityAttributeRequest(field="name", value="ACME", match_resolution=True),
         json={"field": "name", "value": "ACME", "match_resolution": True},
     ),
     ep(
         "project_entity_attributes", "update_project_entity_attribute", "PUT",
-        f"/v1/projects/{P}/entities/{PE}/attributes/attr_7", P, PE, "attr_7",
+        f"{PROJECT_ENTITY_PATH}/attributes/attr_7", PROJECT_ID, PROJECT_ENTITY_ID, "attr_7",
         request=UpdateProjectEntityAttributeRequest(field="country", value="USA", match_resolution=False),
         json={"field": "country", "value": "USA", "match_resolution": False},
     ),
     ep(
         "project_entity_attributes", "delete_project_entity_attribute", "DELETE",
-        f"/v1/projects/{P}/entities/{PE}/attributes/attr_7", P, PE, "attr_7",
+        f"{PROJECT_ENTITY_PATH}/attributes/attr_7", PROJECT_ID, PROJECT_ENTITY_ID, "attr_7",
     ),
-    # project entity supply chain snapshots
     ep(
         "project_entity_supply_chain_snapshots", "get_project_entity_supply_chain_snapshots", "GET",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/snapshots", P, PE,
+        f"{PROJECT_ENTITY_PATH}/supply_chain/snapshots", PROJECT_ID, PROJECT_ENTITY_ID,
     ),
     ep(
         "project_entity_supply_chain_snapshots", "get_project_entity_supply_chain_snapshot_by_id", "GET",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/snapshots/snap_1", P, PE, "snap_1",
+        f"{PROJECT_ENTITY_PATH}/supply_chain/snapshots/snap_1", PROJECT_ID, PROJECT_ENTITY_ID, "snap_1",
     ),
     ep(
         "project_entity_supply_chain_snapshots", "create_project_entity_supply_chain_snapshot", "POST",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/snapshots", P, PE,
+        f"{PROJECT_ENTITY_PATH}/supply_chain/snapshots", PROJECT_ID, PROJECT_ENTITY_ID,
         request=CreateProjectEntitySupplyChainSnapshotRequest(label="baseline"), json={"label": "baseline"},
     ),
     ep(
         "project_entity_supply_chain_snapshots", "delete_project_entity_supply_chain_snapshot_by_id", "DELETE",
-        f"/v1/projects/{P}/entities/{PE}/supply_chain/snapshots/snap_1", P, PE, "snap_1",
+        f"{PROJECT_ENTITY_PATH}/supply_chain/snapshots/snap_1", PROJECT_ID, PROJECT_ENTITY_ID, "snap_1",
     ),
-    # record
     ep(
         "record", "get_record", "GET", "/v1/record/rec_1", "rec_1",
         references_limit=10, references_offset=20,
         query=[("references.limit", "10"), ("references.offset", "20")],
     ),
-    # resolution
     ep(
         "resolution", "resolution", "GET", "/v1/resolution",
         name="ACME Corp", country="USA", type="company", limit=5, search_fallback=True,
         query=[("limit", "5"), ("name", "ACME Corp"), ("country", "USA"), ("type", "company"),
                ("search_fallback", "true")],
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
         "resolution", "resolution_post", "POST", "/v1/resolution",
         request=ResolutionBody(name=["ACME"], address=["1 Main St"]), limit=3,
         query=[("limit", "3")], json={"name": ["ACME"], "address": ["1 Main St"]},
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
-        "resolution", "resolution_persisted", "POST", f"/v1/resolution/persisted/{P}", P,
+        "resolution", "resolution_persisted", "POST", f"/v1/resolution/persisted/{PROJECT_ID}", PROJECT_ID,
         request=ResolutionBody(name=["ACME"], tags=["batch-1"]), offset=10,
         query=[("offset", "10")], json={"name": ["ACME"], "tags": ["batch-1"]},
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
-        "resolution", "resolution_upload", "POST", f"/v1/projects/{P}/resolutions", P,
+        "resolution", "resolution_upload", "POST", f"/v1/projects/{PROJECT_ID}/resolutions", PROJECT_ID,
         request=ResolutionUploadBody(filename="rows.csv", data=[ResolutionBody(name=["ACME"])]),
         json={"filename": "rows.csv", "data": [{"name": ["ACME"]}]},
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
-    # resource
     ep(
         "resource", "save_entity", "POST", "/v1/resource/entity",
-        request=SaveEntityRequest(type="entity", project=P, entity_id="ent_1", label="watch"),
-        json={"type": "entity", "project": P, "entity_id": "ent_1", "label": "watch"},
+        request=SaveEntityRequest(type="entity", project=PROJECT_ID, entity_id="ent_1", label="watch"),
+        json={"type": "entity", "project": PROJECT_ID, "entity_id": "ent_1", "label": "watch"},
     ),
     ep("resource", "delete_resource", "DELETE", "/v1/resource/entity/res_1", "entity", "res_1"),
-    # search
     ep(
         "search", "search_entity", "POST", "/v1/search/entity",
         q="ACME", limit=10, fields=["name"], filter=FilterList(country=["USA"]), facets=True,
         query=[("limit", "10")],
         json={"q": "ACME", "fields": ["name"], "filter": {"country": ["USA"]}, "facets": True},
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
         "search", "search_entity_get", "GET", "/v1/search/entity",
         q="ACME", offset=20, fields="name", advanced=True,
         query=[("q", "ACME"), ("offset", "20"), ("fields", "name"), ("advanced", "true")],
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
         "search", "search_record", "POST", "/v1/search/record",
         q="ACME", offset=5, filter=FilterList(source=["src_1"]),
         query=[("offset", "5")], json={"q": "ACME", "filter": {"source": ["src_1"]}},
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
     ep(
         "search", "search_record_get", "GET", "/v1/search/record",
         q="ACME", limit=1, facets=False,
         query=[("q", "ACME"), ("limit", "1"), ("facets", "false")],
-        statuses=SEARCH,
+        statuses=SEARCH_STATUSES,
     ),
-    # supply chain
     ep(
         "supply_chain", "upstream_trade_traversal", "GET", "/v1/supply_chain/upstream/ent_1", "ent_1",
         product=["8471"], not_countries=["CHN"], tier_1_shipment_country=["VNM"], max_depth=2,
         query=[("product", "8471"), ("-countries", "CHN"), ("tier1_shipment_country", "VNM"), ("max_depth", "2")],
     ),
-    # trade
     ep(
         "trade", "search_shipments", "POST", "/v1/trade/search/shipments",
         q="steel", limit=10, filter=TradeFilterList(hs_code=["7208"]), facets=True,
@@ -391,30 +375,29 @@ ENDPOINTS: typing.List[Endpoint] = [
         filter=TradeFilterList(buyer_country=["USA"]), json={"filter": {"buyer_country": ["USA"]}},
         statuses=(400, 401, 405, 429, 500),
     ),
-    # traversal
     ep(
         "traversal", "traversal", "GET", "/v1/traversal/ent_1", "ent_1",
         max_depth=3, relationships="shareholder_of", sanctioned=True, min_shares=25,
         query=[("max_depth", "3"), ("relationships", "shareholder_of"), ("sanctioned", "true"),
                ("min_shares", "25")],
-        statuses=STD_GATEWAY,
+        statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
     ep(
         "traversal", "ubo", "GET", "/v1/ubo/ent_1", "ent_1",
-        limit=10, pep=True, query=[("limit", "10"), ("pep", "true")], statuses=STD_GATEWAY,
+        limit=10, pep=True, query=[("limit", "10"), ("pep", "true")], statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
     ep(
         "traversal", "ownership", "GET", "/v1/downstream/ent_1", "ent_1",
-        countries="USA", query=[("countries", "USA")], statuses=STD_GATEWAY,
+        countries="USA", query=[("countries", "USA")], statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
     ep(
         "traversal", "watchlist", "GET", "/v1/watchlist/ent_1", "ent_1",
-        offset=5, query=[("offset", "5")], statuses=STD_GATEWAY,
+        offset=5, query=[("offset", "5")], statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
     ep(
         "traversal", "shortest_path", "GET", "/v1/shortest_path",
         entities=["ent_1", "ent_2"], query=[("entities", "ent_1"), ("entities", "ent_2")],
-        statuses=STD_GATEWAY,
+        statuses=STANDARD_AND_GATEWAY_STATUSES,
     ),
 ]
 # fmt: on

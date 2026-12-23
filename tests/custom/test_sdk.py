@@ -8,10 +8,6 @@ from sayari.client import Sayari
 from sayari.environment import SayariEnvironment
 # from . import Connection, encode_record_id
 
-# These tests call the live Sayari API. Without credentials they are skipped rather than erroring; the mocked
-# tests in tests/custom/mocked cover the SDK without network access. A pipeline that must run them (so a
-# missing secret cannot turn the live suite into silent skips) sets SAYARI_REQUIRE_LIVE_TESTS=1, and then
-# missing credentials fail the setup_connection fixture as before.
 _HAVE_CREDENTIALS = bool(os.getenv("CLIENT_ID") and os.getenv("CLIENT_SECRET"))
 _LIVE_TESTS_REQUIRED = os.getenv("SAYARI_REQUIRE_LIVE_TESTS") == "1"
 pytestmark = pytest.mark.skipif(

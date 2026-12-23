@@ -1,10 +1,3 @@
-"""Shared helpers for the mocked SDK tests: a recording fake API and the error-body catalogue.
-
-Everything here runs against ``httpx.MockTransport``. No test in this package talks to a real server; the
-package conftest blocks the real httpx transports so a missed mock fails loudly instead of reaching the
-network.
-"""
-
 import json
 import typing
 import urllib.parse
@@ -35,12 +28,8 @@ TEST_TOKEN = "test-access-token"
 _RaisedT = typing.TypeVar("_RaisedT", bound=BaseException)
 
 
+# The pinned mypy cannot resolve the TypeVar default behind ExceptionInfo.value, so narrow it explicitly.
 def raised(excinfo: "pytest.ExceptionInfo[typing.Any]", kind: typing.Type[_RaisedT]) -> _RaisedT:
-    """Return the exception captured by ``pytest.raises`` typed as ``kind``, failing if it is anything else.
-
-    ``ExceptionInfo.value`` is typed through a TypeVar default that the pinned mypy cannot resolve, so attribute
-    access on it does not type-check. This narrows it explicitly instead of silencing the checker.
-    """
     value = excinfo.value
     assert isinstance(value, kind), f"expected {kind.__name__}, got {type(value).__name__}: {value!r}"
     return value
@@ -48,28 +37,28 @@ def raised(excinfo: "pytest.ExceptionInfo[typing.Any]", kind: typing.Type[_Raise
 
 class ErrorCase(typing.NamedTuple):
     error_class: typing.Type[ApiError]
-    # The Pydantic model the error body is parsed into, or None where the API definition types the body as
-    # ``Optional[Any]`` and the SDK passes the decoded JSON through unchanged.
+    # None where the API types the error body as Optional[Any], so the SDK passes decoded JSON through unchanged.
     body_model: typing.Optional[typing.Type[typing.Any]]
     body: typing.Dict[str, typing.Any]
 
 
-def _std_error(status: int, message: str) -> typing.Dict[str, typing.Any]:
+def _standard_error_body(status: int, message: str) -> typing.Dict[str, typing.Any]:
     return {"status": status, "message": [message], "success": False}
 
 
-# The typed error each documented status maps to, with a body shaped like the API's error responses.
 ERROR_CASES: typing.Dict[int, ErrorCase] = {
-    400: ErrorCase(BadRequest, None, _std_error(400, "invalid query parameter")),
-    401: ErrorCase(Unauthorized, None, _std_error(401, "token expired")),
-    404: ErrorCase(NotFound, NotFoundResponse, _std_error(404, "entity not found")),
-    405: ErrorCase(MethodNotAllowed, MethodNotAllowedResponse, _std_error(405, "method not allowed")),
-    406: ErrorCase(NotAcceptable, NotAcceptableResponse, _std_error(406, "not acceptable")),
-    422: ErrorCase(UnprocessableContent, UnprocessableContentResponse, _std_error(422, "unprocessable content")),
-    429: ErrorCase(RateLimitExceeded, None, _std_error(429, "rate limit exceeded")),
-    500: ErrorCase(InternalServerError, None, _std_error(500, "internal error")),
-    502: ErrorCase(BadGateway, None, _std_error(502, "bad gateway")),
-    520: ErrorCase(SayariConnectionError, None, _std_error(520, "connection error")),
+    400: ErrorCase(BadRequest, None, _standard_error_body(400, "invalid query parameter")),
+    401: ErrorCase(Unauthorized, None, _standard_error_body(401, "token expired")),
+    404: ErrorCase(NotFound, NotFoundResponse, _standard_error_body(404, "entity not found")),
+    405: ErrorCase(MethodNotAllowed, MethodNotAllowedResponse, _standard_error_body(405, "method not allowed")),
+    406: ErrorCase(NotAcceptable, NotAcceptableResponse, _standard_error_body(406, "not acceptable")),
+    422: ErrorCase(
+        UnprocessableContent, UnprocessableContentResponse, _standard_error_body(422, "unprocessable content")
+    ),
+    429: ErrorCase(RateLimitExceeded, None, _standard_error_body(429, "rate limit exceeded")),
+    500: ErrorCase(InternalServerError, None, _standard_error_body(500, "internal error")),
+    502: ErrorCase(BadGateway, None, _standard_error_body(502, "bad gateway")),
+    520: ErrorCase(SayariConnectionError, None, _standard_error_body(520, "connection error")),
 }
 
 ALL_DOCUMENTED_STATUSES = sorted(ERROR_CASES)
@@ -87,8 +76,7 @@ class RecordedRequest(typing.NamedTuple):
         return self.url.path
 
     @property
-    def raw_path(self) -> str:
-        """The path exactly as it went on the wire, before percent-decoding."""
+    def undecoded_path(self) -> str:
         return self.url.raw_path.decode("ascii").split("?", 1)[0]
 
     @property
@@ -103,12 +91,6 @@ Responder = typing.Callable[[httpx.Request], httpx.Response]
 
 
 class FakeApi:
-    """A scripted HTTP server. Queue responses, then inspect what the SDK sent.
-
-    Responses are served in order. When only one is left it is reused, so a test that expects retries
-    can queue a single failing response. If nothing was queued the request fails the test.
-    """
-
     def __init__(self) -> None:
         self.requests: typing.List[RecordedRequest] = []
         self._responses: typing.List[typing.Union[httpx.Response, Responder]] = []
@@ -133,12 +115,18 @@ class FakeApi:
                 timeout=request.extensions.get("timeout", {}),
             )
         )
-        if not self._responses:
-            raise AssertionError(f"FakeApi got an unexpected request: {request.method} {request.url}")
-        response = self._responses[0] if len(self._responses) == 1 else self._responses.pop(0)
+        response = self._next_response(request)
         if callable(response):
             return response(request)
         return httpx.Response(response.status_code, headers=response.headers, content=response.content, request=request)
+
+    # The last queued response is reused so a test expecting retries can queue a single failing response.
+    def _next_response(self, request: httpx.Request) -> typing.Union[httpx.Response, Responder]:
+        if not self._responses:
+            raise AssertionError(f"FakeApi got an unexpected request: {request.method} {request.url}")
+        if len(self._responses) == 1:
+            return self._responses[0]
+        return self._responses.pop(0)
 
     @property
     def transport(self) -> httpx.MockTransport:

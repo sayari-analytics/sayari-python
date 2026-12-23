@@ -14,13 +14,7 @@ class NetworkBlocked(AssertionError):
 
 @pytest.fixture(autouse=True)
 def block_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail any request that reaches a real httpx transport.
-
-    Every request in this package must go through ``httpx.MockTransport``. If one does not, for example the
-    token request made by the OAuth provider's own internal client, the test fails here instead of
-    sending fake credentials to a real server.
-    """
-
+    # Patching the transports also catches the OAuth provider's internal client, which ignores injected clients.
     def refuse_sync(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
         raise NetworkBlocked(f"real network call attempted: {request.method} {request.url}")
 
@@ -33,18 +27,17 @@ def block_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def sleeps(monkeypatch: pytest.MonkeyPatch) -> typing.List[float]:
-    """Record retry back-off delays instead of sleeping through them."""
-    recorded: typing.List[float] = []
+    recorded_delays: typing.List[float] = []
 
     def fake_sleep(seconds: float) -> None:
-        recorded.append(seconds)
+        recorded_delays.append(seconds)
 
     async def fake_async_sleep(seconds: float) -> None:
-        recorded.append(seconds)
+        recorded_delays.append(seconds)
 
     monkeypatch.setattr("sayari.core.http_client.time.sleep", fake_sleep)
     monkeypatch.setattr("sayari.core.http_client.asyncio.sleep", fake_async_sleep)
-    return recorded
+    return recorded_delays
 
 
 @pytest.fixture
@@ -54,7 +47,6 @@ def api() -> FakeApi:
 
 @pytest.fixture
 def client(api: FakeApi) -> BaseClient:
-    """A sync client whose API calls go to ``api``, with a fixed bearer token."""
     return BaseClient(
         base_url=BASE_URL,
         client_id="unused-client-id",
@@ -66,7 +58,6 @@ def client(api: FakeApi) -> BaseClient:
 
 @pytest.fixture
 def async_client(api: FakeApi) -> AsyncBaseClient:
-    """An async client whose API calls go to ``api``, with a fixed bearer token."""
     return AsyncBaseClient(
         base_url=BASE_URL,
         client_id="unused-client-id",
