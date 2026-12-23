@@ -74,6 +74,8 @@ def ep(
     return Endpoint(resource, method, args, kwargs, http_method, path, query or [], json, statuses)
 
 
+# One entry per line group reads as a table; keep the formatter from exploding it.
+# fmt: off
 ENDPOINTS: typing.List[Endpoint] = [
     # attributes
     ep(
@@ -411,3 +413,4 @@ ENDPOINTS: typing.List[Endpoint] = [
         statuses=STD_GATEWAY,
     ),
 ]
+# fmt: on

@@ -123,9 +123,7 @@ class FakeApi:
         response = self._responses[0] if len(self._responses) == 1 else self._responses.pop(0)
         if callable(response):
             return response(request)
-        return httpx.Response(
-            response.status_code, headers=response.headers, content=response.content, request=request
-        )
+        return httpx.Response(response.status_code, headers=response.headers, content=response.content, request=request)
 
     @property
     def transport(self) -> httpx.MockTransport:
