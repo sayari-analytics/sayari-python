@@ -45,6 +45,9 @@ jobs:
         env:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
+          # This job is given the live API secrets, so a missing secret must fail the live tests rather
+          # than let tests/custom/test_sdk.py skip them silently.
+          SAYARI_REQUIRE_LIVE_TESTS: "1"
   run-examples:
     name: Run examples (to look for regressions)
     runs-on: ubuntu-latest
