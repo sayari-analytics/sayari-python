@@ -4,6 +4,9 @@
 # Sayari-analytics Python Library
 
 [![fern shield](https://img.shields.io/badge/%F0%9F%8C%BF-SDK%20generated%20by%20Fern-brightgreen)](https://github.com/fern-api/fern)
+[![CI](https://github.com/sayari-analytics/sayari-python/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sayari-analytics/sayari-python/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/sayari)](https://pypi.org/project/sayari/)
+[![Python versions](https://img.shields.io/pypi/pyversions/sayari)](https://pypi.org/project/sayari/)
 
 The [Sayari](https://sayari.com) Python SDK provides convenient access to the Sayari API from applications written in Python.
 
