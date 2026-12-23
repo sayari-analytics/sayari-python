@@ -181,9 +181,7 @@ class TestSayariTokenFlow:
         assert str(token_api.last.url) == f"{BASE_URL}/oauth/token"
         assert api.last.headers["authorization"] == "Bearer live-token"
 
-    def test_token_is_reused_across_calls(
-        self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock
-    ) -> None:
+    def test_token_is_reused_across_calls(self, api: FakeApi, token_api: FakeApi, sayari: Sayari, clock: Clock) -> None:
         token_api.queue_json(200, token_response("live-token"))
         api.queue_json(200, USAGE_OK)
         for _ in range(3):
@@ -243,8 +241,12 @@ class TestClientConstruction:
     def test_environment_sets_api_and_token_hosts(
         self, environment: SayariEnvironment, expected: str, api: FakeApi, token_api: FakeApi, clock: Clock
     ) -> None:
-        client = Sayari(client_id="my-client-id", client_secret="my-client-secret", environment=environment,
-                        httpx_client=api.sync_client())
+        client = Sayari(
+            client_id="my-client-id",
+            client_secret="my-client-secret",
+            environment=environment,
+            httpx_client=api.sync_client(),
+        )
         connect_token_api(client, token_api)
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, USAGE_OK)
@@ -338,10 +340,18 @@ class TestCsvHelpers:
         assert resolve_entity(sayari, map_csv(header), row) == "best"
         sent = api.last
         assert (sent.method, sent.path) == ("GET", "/v1/resolution")
-        assert sorted(sent.query) == sorted([
-            ("name", "ACME"), ("name", "ACME Corp"), ("identifier", "12345"), ("country", "USA"),
-            ("address", "1 Main St"), ("date_of_birth", "1970-01-01"), ("contact", "a@b.c"), ("type", "company"),
-        ])
+        assert sorted(sent.query) == sorted(
+            [
+                ("name", "ACME"),
+                ("name", "ACME Corp"),
+                ("identifier", "12345"),
+                ("country", "USA"),
+                ("address", "1 Main St"),
+                ("date_of_birth", "1970-01-01"),
+                ("contact", "a@b.c"),
+                ("type", "company"),
+            ]
+        )
 
     def test_resolve_entity_without_matches_returns_none(
         self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
@@ -382,7 +392,10 @@ class TestProcessRow:
         assert out[1]["unresolved"] == ["Ghost Co"]
         assert out[2]["non_risky"].id == "ent_clean"
         assert [r.path for r in api.requests] == [
-            "/v1/resolution", "/v1/entity_summary/ent_risky", "/v1/resolution", "/v1/resolution",
+            "/v1/resolution",
+            "/v1/entity_summary/ent_risky",
+            "/v1/resolution",
+            "/v1/resolution",
             "/v1/entity_summary/ent_clean",
         ]
 
@@ -395,9 +408,7 @@ class TestProcessRow:
         out = self.run(sayari, [["Country Risk Co"]], frozenset({"cpi_score", "basel_aml"}))
         assert list(out[0]) == ["non_risky"]
 
-    def test_api_error_still_signals_done(
-        self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock
-    ) -> None:
+    def test_api_error_still_signals_done(self, api: FakeApi, sayari: Sayari, token_api: FakeApi, clock: Clock) -> None:
         token_api.queue_json(200, token_response("t"))
         api.queue_json(200, resolution_payload(("ent_x", 90.0)))
         api.queue_json(404, {"status": 404, "message": ["gone"], "success": False})

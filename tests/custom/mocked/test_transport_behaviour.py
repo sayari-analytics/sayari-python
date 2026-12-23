@@ -262,8 +262,12 @@ class TestRequestOptions:
 
     def test_per_request_timeout_overrides_client_timeout(self, api: FakeApi) -> None:
         client = BaseClient(
-            base_url=BASE_URL, client_id="i", client_secret="s", timeout=7,
-            httpx_client=api.sync_client(), _token_getter_override=lambda: TEST_TOKEN,
+            base_url=BASE_URL,
+            client_id="i",
+            client_secret="s",
+            timeout=7,
+            httpx_client=api.sync_client(),
+            _token_getter_override=lambda: TEST_TOKEN,
         )
         api.queue_json(200, USAGE_OK)
         client.info.get_usage()
@@ -274,8 +278,11 @@ class TestRequestOptions:
     @pytest.mark.xfail(strict=True, reason="generator bug: a custom httpx client's timeout is replaced by None")
     def test_custom_httpx_client_timeout_is_kept(self, api: FakeApi) -> None:
         client = BaseClient(
-            base_url=BASE_URL, client_id="i", client_secret="s",
-            httpx_client=httpx.Client(transport=api.transport, timeout=5), _token_getter_override=lambda: TEST_TOKEN,
+            base_url=BASE_URL,
+            client_id="i",
+            client_secret="s",
+            httpx_client=httpx.Client(transport=api.transport, timeout=5),
+            _token_getter_override=lambda: TEST_TOKEN,
         )
         api.queue_json(200, USAGE_OK)
         client.info.get_usage()
@@ -283,8 +290,11 @@ class TestRequestOptions:
 
     def test_base_url_trailing_slash_is_tolerated(self, api: FakeApi) -> None:
         client = BaseClient(
-            base_url=BASE_URL + "/", client_id="i", client_secret="s",
-            httpx_client=api.sync_client(), _token_getter_override=lambda: TEST_TOKEN,
+            base_url=BASE_URL + "/",
+            client_id="i",
+            client_secret="s",
+            httpx_client=api.sync_client(),
+            _token_getter_override=lambda: TEST_TOKEN,
         )
         api.queue_json(200, USAGE_OK)
         client.info.get_usage()
