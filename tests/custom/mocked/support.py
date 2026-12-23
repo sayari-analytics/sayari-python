@@ -65,6 +65,7 @@ class RecordedRequest(typing.NamedTuple):
     url: httpx.URL
     headers: httpx.Headers
     body: bytes
+    timeout: typing.Dict[str, typing.Optional[float]]
 
     @property
     def path(self) -> str:
@@ -109,7 +110,13 @@ class FakeApi:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(
-            RecordedRequest(method=request.method, url=request.url, headers=request.headers, body=request.read())
+            RecordedRequest(
+                method=request.method,
+                url=request.url,
+                headers=request.headers,
+                body=request.read(),
+                timeout=request.extensions.get("timeout", {}),
+            )
         )
         if not self._responses:
             raise AssertionError(f"FakeApi got an unexpected request: {request.method} {request.url}")
