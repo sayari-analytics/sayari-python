@@ -14,7 +14,9 @@ import pydantic
 import pytest
 
 from sayari.base_client import AsyncBaseClient, BaseClient
+from sayari.client import encode_record_id
 from sayari.core.api_error import ApiError
+from sayari.record.types.get_record_response import GetRecordResponse
 
 from .endpoints import ENDPOINTS, Endpoint
 from .schema_payloads import minimal_instance
@@ -189,3 +191,38 @@ def test_endpoint_table_covers_every_public_api_method(client: BaseClient, async
                 if not name.startswith("_") and callable(getattr(sub_client, name)):
                     public.add((resource, name))
         assert public == covered
+
+
+class TestPathParameters:
+    def test_pre_encoded_record_id_reaches_the_wire_intact(self, api: FakeApi, client: BaseClient) -> None:
+        api.queue_json(200, minimal_instance(GetRecordResponse))
+        client.record.get_record(encode_record_id("src/rec 1"))
+        assert api.last.raw_path == "/v1/record/src%2Frec%201"
+
+    @pytest.mark.xfail(strict=True, reason="generator bug: path parameters are interpolated without percent-encoding")
+    def test_raw_record_id_with_slash_is_encoded_by_the_sdk(self, api: FakeApi, client: BaseClient) -> None:
+        api.queue_json(200, minimal_instance(GetRecordResponse))
+        client.record.get_record("src/rec")
+        assert api.last.raw_path == "/v1/record/src%2Frec"
+
+
+class TestMalformedErrorBodies:
+    @pytest.mark.xfail(
+        strict=True, reason="generator behaviour: a typed error body that fails validation leaks pydantic errors"
+    )
+    def test_malformed_404_body_still_raises_an_api_error(self, api: FakeApi, client: BaseClient) -> None:
+        api.queue_json(404, {"error": "not here"})
+        with pytest.raises(ApiError):
+            client.entity.get_entity("ent_1")
+
+    def test_malformed_404_body_currently_raises_validation_error(self, api: FakeApi, client: BaseClient) -> None:
+        api.queue_json(404, {"error": "not here"})
+        with pytest.raises(pydantic.ValidationError):
+            client.entity.get_entity("ent_1")
+
+    def test_malformed_untyped_error_body_passes_through(self, api: FakeApi, client: BaseClient) -> None:
+        # 400/401/429/500 bodies are typed Optional[Any], so any JSON is accepted as-is.
+        api.queue_json(400, ["unexpected", "shape"])
+        with pytest.raises(ApiError) as excinfo:
+            client.entity.get_entity("ent_1")
+        assert excinfo.value.body == ["unexpected", "shape"]
