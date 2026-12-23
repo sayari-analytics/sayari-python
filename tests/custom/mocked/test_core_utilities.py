@@ -277,3 +277,20 @@ class TestHttpClient:
             files={"file": [("a.txt", b"1"), ("b.txt", b"2")]},
         )
         assert b'filename="a.txt"' in api.last.body and b'filename="b.txt"' in api.last.body
+
+
+class TestNetworkGuard:
+    """The package conftest must stop any request that is not mocked, so no test can reach a real server."""
+
+    def test_sync_request_is_blocked(self) -> None:
+        from .conftest import NetworkBlocked
+
+        with pytest.raises(NetworkBlocked):
+            httpx.Client().get("https://api.sayari.com/v1/usage")
+
+    async def test_async_request_is_blocked(self) -> None:
+        from .conftest import NetworkBlocked
+
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(NetworkBlocked):
+                await client.get("https://api.sayari.com/v1/usage")
