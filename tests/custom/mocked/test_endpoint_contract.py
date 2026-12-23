@@ -20,7 +20,7 @@ from sayari.record.types.get_record_response import GetRecordResponse
 
 from .endpoints import ENDPOINTS, Endpoint
 from .schema_payloads import minimal_instance
-from .support import ALL_DOCUMENTED_STATUSES, ERROR_CASES, TEST_TOKEN, FakeApi
+from .support import ALL_DOCUMENTED_STATUSES, ERROR_CASES, TEST_TOKEN, FakeApi, raised
 
 ENDPOINT_PARAMS = [pytest.param(e, id=e.id) for e in ENDPOINTS]
 
@@ -72,9 +72,9 @@ def _assert_success_result(result: typing.Any, return_type: typing.Any, payload:
     assert json.loads(adapter.dump_json(result, by_alias=True, exclude_unset=True)) == payload
 
 
-def _assert_error(excinfo: pytest.ExceptionInfo, endpoint: Endpoint, status: int) -> None:
+def _assert_error(excinfo: "pytest.ExceptionInfo[typing.Any]", endpoint: Endpoint, status: int) -> None:
     case = ERROR_CASES[status]
-    err = excinfo.value
+    err = raised(excinfo, ApiError)
     assert err.status_code == status
     if status not in endpoint.statuses:
         # Not documented for this endpoint: a plain ApiError with the raw JSON.
@@ -116,9 +116,10 @@ class TestSyncEndpoints:
         api.queue_json(418, body)
         with pytest.raises(ApiError) as excinfo:
             _sync_call(client, endpoint)
-        assert type(excinfo.value) is ApiError
-        assert excinfo.value.status_code == 418
-        assert excinfo.value.body == body
+        err = raised(excinfo, ApiError)
+        assert type(err) is ApiError
+        assert err.status_code == 418
+        assert err.body == body
 
     @pytest.mark.parametrize("endpoint", ENDPOINT_PARAMS)
     def test_non_json_error_body_raises_api_error_with_text(
@@ -128,9 +129,10 @@ class TestSyncEndpoints:
         api.queue_text(500, "<html>upstream timeout</html>", headers={"content-type": "text/html"})
         with pytest.raises(ApiError) as excinfo:
             _sync_call(client, endpoint)
-        assert type(excinfo.value) is ApiError
-        assert excinfo.value.status_code == 500
-        assert excinfo.value.body == "<html>upstream timeout</html>"
+        err = raised(excinfo, ApiError)
+        assert type(err) is ApiError
+        assert err.status_code == 500
+        assert err.body == "<html>upstream timeout</html>"
 
 
 class TestAsyncEndpoints:
@@ -162,9 +164,10 @@ class TestAsyncEndpoints:
         api.queue_json(418, body)
         with pytest.raises(ApiError) as excinfo:
             await _async_call(async_client, endpoint)
-        assert type(excinfo.value) is ApiError
-        assert excinfo.value.status_code == 418
-        assert excinfo.value.body == body
+        err = raised(excinfo, ApiError)
+        assert type(err) is ApiError
+        assert err.status_code == 418
+        assert err.body == body
 
     @pytest.mark.parametrize("endpoint", ENDPOINT_PARAMS)
     async def test_non_json_error_body_raises_api_error_with_text(
@@ -173,9 +176,10 @@ class TestAsyncEndpoints:
         api.queue_text(500, "<html>upstream timeout</html>", headers={"content-type": "text/html"})
         with pytest.raises(ApiError) as excinfo:
             await _async_call(async_client, endpoint)
-        assert type(excinfo.value) is ApiError
-        assert excinfo.value.status_code == 500
-        assert excinfo.value.body == "<html>upstream timeout</html>"
+        err = raised(excinfo, ApiError)
+        assert type(err) is ApiError
+        assert err.status_code == 500
+        assert err.body == "<html>upstream timeout</html>"
 
 
 def test_endpoint_table_covers_every_public_api_method(client: BaseClient, async_client: AsyncBaseClient) -> None:
@@ -225,4 +229,5 @@ class TestMalformedErrorBodies:
         api.queue_json(400, ["unexpected", "shape"])
         with pytest.raises(ApiError) as excinfo:
             client.entity.get_entity("ent_1")
-        assert excinfo.value.body == ["unexpected", "shape"]
+        err = raised(excinfo, ApiError)
+        assert err.body == ["unexpected", "shape"]

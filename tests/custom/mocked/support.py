@@ -10,6 +10,7 @@ import typing
 import urllib.parse
 
 import httpx
+import pytest
 
 from sayari.core.api_error import ApiError
 from sayari.shared_errors.errors.bad_gateway import BadGateway
@@ -29,6 +30,20 @@ from sayari.shared_errors.types.unprocessable_content_response import Unprocessa
 
 BASE_URL = "https://api.test.sayari.invalid"
 TEST_TOKEN = "test-access-token"
+
+
+_RaisedT = typing.TypeVar("_RaisedT", bound=BaseException)
+
+
+def raised(excinfo: "pytest.ExceptionInfo[typing.Any]", kind: typing.Type[_RaisedT]) -> _RaisedT:
+    """Return the exception captured by ``pytest.raises`` typed as ``kind``, failing if it is anything else.
+
+    ``ExceptionInfo.value`` is typed through a TypeVar default that the pinned mypy cannot resolve, so attribute
+    access on it does not type-check. This narrows it explicitly instead of silencing the checker.
+    """
+    value = excinfo.value
+    assert isinstance(value, kind), f"expected {kind.__name__}, got {type(value).__name__}: {value!r}"
+    return value
 
 
 class ErrorCase(typing.NamedTuple):

@@ -149,7 +149,9 @@ class TestWireAliases:
         assert model.dict() == {"to": None, "risk_category": ["sanctions"]}
 
     def test_model_construct_accepts_wire_names(self) -> None:
-        model = RiskChangeFilters.model_construct(**{"from": "2024-06-01"})
+        # "from" is a Python keyword, so the wire name can only arrive through an untyped mapping.
+        wire_fields: typing.Dict[str, typing.Any] = {"from": "2024-06-01"}
+        model = RiskChangeFilters.model_construct(**wire_fields)
         assert model.from_ == "2024-06-01"
 
 
@@ -179,12 +181,19 @@ class TestFiles:
             with_content_type(file=("a", b"x", None, {}, "extra"), default_content_type="text/csv")  # type: ignore
 
 
+def _base_url_supplier(base_url: typing.Optional[str]) -> typing.Optional[typing.Callable[[], str]]:
+    if base_url is None:
+        return None
+    url = base_url
+    return lambda: url
+
+
 def http_client(api: FakeApi, base_url: typing.Optional[str] = BASE_URL) -> HttpClient:
     return HttpClient(
         httpx_client=api.sync_client(),
         base_timeout=lambda: 10,
         base_headers=lambda: {"X-Base": "1"},
-        base_url=(lambda: base_url) if base_url is not None else None,
+        base_url=_base_url_supplier(base_url),
     )
 
 
@@ -193,7 +202,7 @@ def async_http_client(api: FakeApi, base_url: typing.Optional[str] = BASE_URL) -
         httpx_client=api.async_client(),
         base_timeout=lambda: 10,
         base_headers=lambda: {"X-Base": "1"},
-        base_url=(lambda: base_url) if base_url is not None else None,
+        base_url=_base_url_supplier(base_url),
     )
 
 

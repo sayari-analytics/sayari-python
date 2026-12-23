@@ -38,7 +38,7 @@ from sayari.shared_errors.errors.internal_server_error import InternalServerErro
 from sayari.shared_errors.errors.unauthorized import Unauthorized
 
 from .schema_payloads import minimal_instance
-from .support import BASE_URL, FakeApi
+from .support import BASE_URL, FakeApi, raised
 
 USAGE_OK = minimal_instance(UsageResponse)
 TOKEN_BODY = {
@@ -79,9 +79,17 @@ def token_api() -> FakeApi:
     return FakeApi()
 
 
-def connect_token_api(client: typing.Union[Sayari, AsyncSayari], token_api: FakeApi) -> OAuthTokenProvider:
-    provider = client._client_wrapper._token.__self__  # the bound OAuthTokenProvider.get_token
+def token_provider_of(client: typing.Union[Sayari, AsyncSayari]) -> OAuthTokenProvider:
+    """The OAuthTokenProvider behind a client: its wrapper's token supplier is the bound ``get_token``."""
+    token = client._client_wrapper._token
+    assert isinstance(token, types.MethodType), f"expected a bound get_token, got {token!r}"
+    provider = token.__self__
     assert isinstance(provider, OAuthTokenProvider)
+    return provider
+
+
+def connect_token_api(client: typing.Union[Sayari, AsyncSayari], token_api: FakeApi) -> OAuthTokenProvider:
+    provider = token_provider_of(client)
     provider._auth_client._client_wrapper.httpx_client.httpx_client = token_api.sync_client()
     return provider
 
@@ -140,8 +148,9 @@ class TestOAuthTokenProvider:
         token_api.queue_json(401, {"error": "access_denied", "error_description": "Unauthorized"})
         with pytest.raises(Unauthorized) as excinfo:
             provider_on(token_api).get_token()
-        assert excinfo.value.status_code == 401
-        assert excinfo.value.body == {"error": "access_denied", "error_description": "Unauthorized"}
+        err = raised(excinfo, Unauthorized)
+        assert err.status_code == 401
+        assert err.body == {"error": "access_denied", "error_description": "Unauthorized"}
 
     def test_bad_request_and_server_error(self, token_api: FakeApi, clock: Clock) -> None:
         token_api.queue_json(400, {"error": "invalid_request"}).queue_json(500, {"error": "server"})
@@ -155,8 +164,9 @@ class TestOAuthTokenProvider:
         token_api.queue_text(502, "Bad Gateway")
         with pytest.raises(ApiError) as excinfo:
             provider_on(token_api).get_token()
-        assert type(excinfo.value) is ApiError
-        assert (excinfo.value.status_code, excinfo.value.body) == (502, "Bad Gateway")
+        err = raised(excinfo, ApiError)
+        assert type(err) is ApiError
+        assert (err.status_code, err.body) == (502, "Bad Gateway")
 
     def test_failed_refresh_keeps_failing_until_auth_recovers(self, token_api: FakeApi, clock: Clock) -> None:
         token_api.queue_json(200, token_response("tok-1", expires_in=300))
@@ -261,7 +271,7 @@ class TestClientConstruction:
     def test_base_url_takes_precedence_over_environment(self) -> None:
         client = Sayari(client_id="i", client_secret="s", base_url=BASE_URL, environment=SayariEnvironment.DEV)
         assert client._client_wrapper.get_base_url() == BASE_URL
-        provider = client._client_wrapper._token.__self__
+        provider = token_provider_of(client)
         assert provider._auth_client._client_wrapper.get_base_url() == BASE_URL
 
     def test_neither_base_url_nor_environment_is_rejected(self) -> None:
@@ -418,6 +428,7 @@ class TestProcessRow:
         todo.put(None)
         with pytest.raises(ApiError) as excinfo:
             process_row(sayari, map_csv(["Name"]), todo, results)
-        assert excinfo.value.status_code == 404
+        err = raised(excinfo, ApiError)
+        assert err.status_code == 404
         assert results.get_nowait() is None
         assert results.empty()

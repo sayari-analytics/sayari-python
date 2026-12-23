@@ -30,7 +30,7 @@ from sayari.info.types.usage_response import UsageResponse
 from sayari.search.types.entity_search_response import EntitySearchResponse
 
 from .schema_payloads import minimal_instance
-from .support import BASE_URL, TEST_TOKEN, FakeApi
+from .support import BASE_URL, TEST_TOKEN, FakeApi, raised
 
 USAGE_OK = minimal_instance(UsageResponse)
 
@@ -46,7 +46,8 @@ class TestSyncRetries:
         api.queue_json(503, {"message": "unavailable"})
         with pytest.raises(ApiError) as excinfo:
             client.info.get_usage()
-        assert excinfo.value.status_code == 503
+        err = raised(excinfo, ApiError)
+        assert err.status_code == 503
         assert len(api.requests) == 1
         assert sleeps == []
 
@@ -84,7 +85,8 @@ class TestSyncRetries:
         api.queue_json(429, {"status": 429, "message": ["slow down"], "success": False})
         with pytest.raises(RateLimitExceeded) as excinfo:
             client.info.get_usage(request_options={"max_retries": 5})
-        assert excinfo.value.status_code == 429
+        err = raised(excinfo, RateLimitExceeded)
+        assert err.status_code == 429
         # Counter runs 2, 3, 4: three retries on top of the first attempt.
         assert len(api.requests) == 4
         assert len(sleeps) == 3
@@ -118,7 +120,8 @@ class TestSyncRetries:
         api.queue_json(status, {"status": status, "message": ["no"], "success": False})
         with pytest.raises(error) as excinfo:
             client.info.get_usage(request_options={"max_retries": 5})
-        assert excinfo.value.status_code == status
+        err = raised(excinfo, ApiError)
+        assert err.status_code == status
         assert len(api.requests) == 1
         assert sleeps == []
 
@@ -186,7 +189,7 @@ class TestAsyncRetries:
 
 class TestRetryAfterParsing:
     def test_absent(self) -> None:
-        assert _parse_retry_after(httpx.Headers({})) is None
+        assert _parse_retry_after(httpx.Headers()) is None
 
     @pytest.mark.parametrize("value,expected", [("0", 0.0), ("5", 5.0), (" 12 ", 12.0)])
     def test_integer_seconds(self, value: str, expected: float) -> None:
@@ -304,8 +307,9 @@ class TestRequestOptions:
         api.queue_text(200, "OK")
         with pytest.raises(ApiError) as excinfo:
             client.info.get_usage()
-        assert excinfo.value.status_code == 200
-        assert excinfo.value.body == "OK"
+        err = raised(excinfo, ApiError)
+        assert err.status_code == 200
+        assert err.body == "OK"
 
     def test_api_error_str_includes_status_and_body(self) -> None:
         assert str(ApiError(status_code=503, body={"m": 1})) == "status_code: 503, body: {'m': 1}"
